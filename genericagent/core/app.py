@@ -66,26 +66,64 @@ _configure_stdio_utf8()
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from genericagent.llm.core import NativeClaudeSession, NativeOAISession
-from genericagent.llm.client import load_clients_from_yaml
 from genericagent.core.loop import agent_runner_loop
 from genericagent.core.handler import GenericAgentHandler, smart_format, get_global_memory, format_error, consume_file
 from genericagent.core.skills import build_skill_prompt
 from genericagent.core import transcripts as session_transcript
-from genericagent.core import goal as goal_core
-from genericagent.core import goal_evaluator
-from genericagent.core import goal_proposal
-from genericagent.core import goal_metadata
-from genericagent.core import goal_telemetry
-from genericagent.core import goal_nudge
-from genericagent.media import image_codec
-try:
-    from genericagent.core.context import compact_agent_context, replace_log_with_compact_history
-except Exception:  # 压缩核心导入失败时降级：/compact 报不可用，不影响主流程
-    compact_agent_context = None
-    replace_log_with_compact_history = None
 from genericagent.core.project_instructions import build_ga_project_instructions, load_base_system_prompt
 from genericagent.agents.state import append_jsonl_event, append_parent_inbox_event, atomic_write_json, now_iso, read_json_or_none, sha256_file
 from genericagent.agents.prompts import build_agent_role_usage_hint
+
+
+def load_clients_from_yaml(*args, **kwargs):
+    from genericagent.llm.client import load_clients_from_yaml as _impl
+    return _impl(*args, **kwargs)
+
+
+_LAZY_SUBMODULES = {
+    "goal_core": "genericagent.core.goal",
+    "goal_evaluator": "genericagent.core.goal_evaluator",
+    "goal_proposal": "genericagent.core.goal_proposal",
+    "goal_metadata": "genericagent.core.goal_metadata",
+    "goal_telemetry": "genericagent.core.goal_telemetry",
+    "goal_nudge": "genericagent.core.goal_nudge",
+    "image_codec": "genericagent.media.image_codec",
+}
+
+
+class _LazyModuleProxy:
+    def __init__(self, target_name: str, export_name: str):
+        object.__setattr__(self, "_target_name", target_name)
+        object.__setattr__(self, "_export_name", export_name)
+
+    def _load(self):
+        import importlib as _il
+        mod = _il.import_module(object.__getattribute__(self, "_target_name"))
+        globals()[object.__getattribute__(self, "_export_name")] = mod
+        return mod
+
+    def __getattr__(self, attr):
+        return getattr(self._load(), attr)
+
+    def __setattr__(self, attr, value):
+        setattr(self._load(), attr, value)
+
+    def __delattr__(self, attr):
+        delattr(self._load(), attr)
+
+
+for _export_name, _target_name in _LAZY_SUBMODULES.items():
+    globals()[_export_name] = _LazyModuleProxy(_target_name, _export_name)
+
+
+def compact_agent_context(*args, **kwargs):
+    from genericagent.core.context import compact_agent_context as _fn
+    return _fn(*args, **kwargs)
+
+
+def replace_log_with_compact_history(*args, **kwargs):
+    from genericagent.core.context import replace_log_with_compact_history as _fn
+    return _fn(*args, **kwargs)
 
 _record_startup_phase('imports_complete')
 

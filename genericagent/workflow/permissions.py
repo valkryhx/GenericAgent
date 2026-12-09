@@ -21,7 +21,7 @@ EVIDENCE_ROLES = frozenset({"verification", "review"})
 # denies exactly these, and the runtime uses the same set to record observed
 # mutation evidence (a fact) instead of predicting "is this a coding task"
 # from model-declared roles.
-MUTATING_TOOL_NAMES = frozenset({"file_write", "file_patch"})
+MUTATING_TOOL_NAMES = frozenset({"file_write", "file_patch", "file_multi_patch"})
 EXECUTE_TOOL_NAMES = frozenset({"code_run", "web_execute_js"})
 DENIED_READ_ONLY_STATIC_TOOLS = MUTATING_TOOL_NAMES | EXECUTE_TOOL_NAMES
 # Team control-plane tools change task-board metadata and deliver messages; they

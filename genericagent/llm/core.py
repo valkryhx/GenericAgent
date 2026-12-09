@@ -1,10 +1,21 @@
-import copy, os, json, re, time, requests, sys, threading, queue, urllib3, base64, importlib, uuid
+import copy, os, json, re, time, sys, threading, queue, base64, importlib, uuid
 from datetime import datetime
 from genericagent import paths
 from genericagent.core import tokens as token_meter
 from genericagent.core.cache_stats import format_trace, record_usage as record_cache_usage
 from genericagent.core.errors import ContextOverflowError, is_context_overflow_error
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def _ensure_requests():
+    req = globals().get("requests")
+    if req is None:
+        import requests as _req
+        import urllib3 as _urllib3
+        _urllib3.disable_warnings(_urllib3.exceptions.InsecureRequestWarning)
+        globals()["requests"] = _req
+        globals()["urllib3"] = _urllib3
+        return _req
+    return req
 _RESP_CACHE_KEY = str(uuid.uuid4())
 DEFAULT_CONTEXT_WIN = 400_000
 # 硬裁剪触发后，回收到的目标 token 水位（相对硬线的比例）。保留旧的「压到 6 成」
@@ -52,6 +63,10 @@ def reload_mykeys():
 
 def __getattr__(name):  # once guard in PEP 562
     if name == 'mykeys': return reload_mykeys()[0]
+    if name == 'requests': return _ensure_requests()
+    if name == 'urllib3':
+        _ensure_requests()
+        return globals()['urllib3']
     raise AttributeError(f"module 'llmcore' has no attribute {name}")
 
 MICROCOMPACT_CLEAR_MARKER = "[old tool result cleared]"
@@ -768,8 +783,9 @@ def _get_http_session(sess):
         session = getattr(sess, "_http_session", None)
         if session is not None:
             return session
-        session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(
+        req = _ensure_requests()
+        session = req.Session()
+        adapter = req.adapters.HTTPAdapter(
             pool_connections=_HTTP_POOL_CONNECTIONS,
             pool_maxsize=_HTTP_POOL_MAXSIZE,
             max_retries=0,  # _stream_with_retry owns the retry policy.
@@ -891,7 +907,7 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
                         streamed = True; outq.put(("chunk", chunk))
                 except StopIteration as e:
                     outq.put(("done", e.value or [])); return
-        except (requests.Timeout, requests.ConnectionError) as e:
+        except (_ensure_requests().Timeout, _ensure_requests().ConnectionError) as e:
             outq.put(("retry_error", e, streamed))
         except Exception as e:
             if _cancelled(): outq.put(("cancelled",)); return

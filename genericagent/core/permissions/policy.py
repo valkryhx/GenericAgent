@@ -15,7 +15,9 @@ agent 对同一工具的读/写认知一致。决策对象也复用 workflow_per
 from __future__ import annotations
 
 from genericagent.workflow.permissions import (
+    ALLOWED_READ_ONLY_STATIC_TOOLS,
     DENIED_READ_ONLY_STATIC_TOOLS,
+    TEAM_CONTROL_PLANE_TOOLS,
     PermissionDecision,
     is_mcp_tool_name,
     parse_mcp_tool_name,
@@ -30,26 +32,11 @@ FULL_ACCESS = "full_access"
 PERMISSION_MODES = (READ_ONLY, ASK, FULL_ACCESS)
 DEFAULT_PERMISSION_MODE = FULL_ACCESS
 
-# 与 workflow_permissions.ALLOWED_READ_ONLY_STATIC_TOOLS 同源的静态只读白名单。
-# 这些工具即便名字不带 read/list 前缀也应归为读类。
-#
-# `file_glob` / `file_grep` 必须在这里：它们是纯读操作（列目录 / 匹配内容），
-# 名字里的 glob/grep 不匹配下面任何 read 前缀，漏登记就会被判成 unknown →
-# 只读档拒绝，而 reason 写作 "static_unknown"，看起来像"工具不存在"。这个白名单
-# 与 workflow 那份必须同步增删，见 tests/test_read_tool_classification.py。
-_STATIC_READ_TOOLS = frozenset(
-    {
-        "file_read",
-        "file_glob",
-        "file_grep",
-        "web_scan",
-        "web_fetch",
-        "no_tool",
-        "ask_user",
-        "ask_user_question",
-        "load_skill",
-        "propose_goal",
-    }
+# 单一权威源（SSOT）：直接派生自 workflow.permissions.ALLOWED_READ_ONLY_STATIC_TOOLS，
+# 彻底消灭「新增只读工具改一漏三」的历史根因。
+_STATIC_READ_TOOLS = (
+    (ALLOWED_READ_ONLY_STATIC_TOOLS - TEAM_CONTROL_PLANE_TOOLS - frozenset({"structured_output"}))
+    | frozenset({"ask_user_question", "propose_goal"})
 )
 
 # 「必须问人」的工具集合从 ask_user_question 模块取，避免两处各写一份、

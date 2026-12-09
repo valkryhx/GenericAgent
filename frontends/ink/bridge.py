@@ -3761,29 +3761,29 @@ class GenericAgentBridge:
         thread = getattr(self, "_consume_thread", None)
         return thread is not None and thread.is_alive()
 
-    def _handle_goal_wake(self, prompt: str) -> bool:
-        """Inject a goal auto-wake (2-B check-in / 3 retry) as a new turn.
-
-        Mirrors ``_handle_hook_wake``: respect the session guard and, if the
-        agent is busy or another consumer is active, wait for idle first so
-        the wake never lands inside a live generation.
-        """
+    def _defer_when_idle(self, fn: Callable[[], bool], *, thread_name: str) -> bool:
+        """统一后台唤醒排队：若主 agent 繁忙则单守护线程短退避等待空闲再执行。"""
         if getattr(self.agent, "is_running", False) or self._is_consuming():
-            threading.Thread(
-                target=self._submit_goal_wake_when_idle,
-                args=(prompt,),
-                daemon=True,
-                name="ga-goal-wake-wait",
-            ).start()
+            def _runner():
+                while getattr(self.agent, "is_running", False) or self._is_consuming():
+                    if bool(getattr(self, "_shutdown_requested", False)):
+                        return False
+                    time.sleep(0.05)
+                return fn()
+
+            threading.Thread(target=_runner, daemon=True, name=thread_name).start()
             return True
-        return self._submit_goal_wake(prompt)
+        return fn()
+
+    def _handle_goal_wake(self, prompt: str) -> bool:
+        """Inject a goal auto-wake (2-B check-in / 3 retry) as a new turn."""
+        return self._defer_when_idle(
+            lambda: self._submit_goal_wake(prompt),
+            thread_name="ga-goal-wake-wait",
+        )
 
     def _submit_goal_wake_when_idle(self, prompt: str) -> bool:
-        while getattr(self.agent, "is_running", False) or self._is_consuming():
-            if bool(getattr(self, "_shutdown_requested", False)):
-                return False
-            time.sleep(0.1)
-        return self._submit_goal_wake(prompt)
+        return self._handle_goal_wake(prompt)
 
     def _submit_goal_wake(self, prompt: str) -> bool:
         if bool(getattr(self, "_shutdown_requested", False)):
@@ -3805,12 +3805,7 @@ class GenericAgentBridge:
         ).start()
         return True
 
-    def _handle_hook_wake(self, request) -> bool:
-        """Inject local asyncRewake feedback as a protected follow-up turn.
-
-        The request carries the session id at completion time. A new session
-        must never receive a wake produced by the old one.
-        """
+    def _hook_wake_session_ok(self, request) -> bool:
         current_session = str(getattr(self.agent, "session_id", "") or "")
         if request.session_id and current_session and request.session_id != current_session:
             self.emit({
@@ -3819,33 +3814,19 @@ class GenericAgentBridge:
                 "reason": "session_changed",
             })
             return False
-        if getattr(self.agent, "is_running", False) or self._is_consuming():
-            # CC queues wake feedback with priority=next. Parking it here keeps
-            # it out of the live generation, then a small watcher submits it
-            # only after the current turn has fully drained.
-            threading.Thread(
-                target=self._submit_hook_wake_when_idle,
-                args=(request,),
-                daemon=True,
-                name=f"ga-hook-wake-wait-{request.hook_run_id}",
-            ).start()
-            return True
-        return self._submit_hook_wake(request)
+        return True
+
+    def _handle_hook_wake(self, request) -> bool:
+        """Inject local asyncRewake feedback as a protected follow-up turn."""
+        if not self._hook_wake_session_ok(request):
+            return False
+        return self._defer_when_idle(
+            lambda: self._hook_wake_session_ok(request) and self._submit_hook_wake(request),
+            thread_name=f"ga-hook-wake-wait-{request.hook_run_id}",
+        )
 
     def _submit_hook_wake_when_idle(self, request) -> bool:
-        while getattr(self.agent, "is_running", False) or self._is_consuming():
-            if bool(getattr(self, "_shutdown_requested", False)):
-                return False
-            time.sleep(0.1)
-        current_session = str(getattr(self.agent, "session_id", "") or "")
-        if request.session_id and current_session and request.session_id != current_session:
-            self.emit({
-                "type": "hook_wake_dropped",
-                "hookRunId": request.hook_run_id,
-                "reason": "session_changed",
-            })
-            return False
-        return self._submit_hook_wake(request)
+        return self._handle_hook_wake(request)
 
     def _submit_hook_wake(self, request) -> bool:
         from genericagent.agents.notifications import SYSTEM_NOTIFICATION_HEADER
@@ -3876,16 +3857,9 @@ class GenericAgentBridge:
         return True
 
     def _await_agent_idle(self, timeout: float = 180.0) -> None:
-        """Wait until the agent's own turn finalization is done before reporting idle.
-
-        The ``done`` item reaches the UI before the agent's finally block finishes
-        (post-turn compaction and precompute still hold ``is_running``). Reporting
-        idle early makes the next command fail with "agent is running" -- observed
-        on a real TUI session right after a turn.
-        """
         deadline = time.monotonic() + timeout
         while getattr(self.agent, "is_running", False) and time.monotonic() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.01)
 
     def _consume_display_queue(self, task_id: int, display_queue: queue.Queue) -> None:
         last_usage = None
@@ -3950,12 +3924,126 @@ class GenericAgentBridge:
             self._submit_when_idle(text)
 
 
+def _cmd_arg(command: dict[str, Any], *keys: str, default: Any = "") -> Any:
+    for k in keys:
+        val = command.get(k)
+        if val is not None and val != "":
+            return val
+    return default
+
+
+def _cmd_timeout(command: dict[str, Any]) -> float | None:
+    raw = command.get("timeoutSeconds")
+    if raw is None:
+        raw = command.get("timeout_seconds")
+    return float(raw) if raw is not None else None
+
+
+def _dispatch_jsonl_command(bridge: GenericAgentBridge, command: dict[str, Any]) -> bool:
+    """Declarative JSONL command dispatcher; returns True to exit loop (shutdown)."""
+    cmd_type = command.get("type")
+
+    def _submit(c):
+        images = c.get("images")
+        bridge.submit(str(c.get("text") or ""), images=images if isinstance(images, list) or images is None else [])
+
+    def _model_switch(c):
+        sel = str(c.get("selector") or "")
+        if c.get("reasoningEffort") is None:
+            bridge.model_switch(sel)
+        else:
+            bridge.model_switch(sel, reasoning_effort=str(c.get("reasoningEffort")).strip().lower())
+
+    def _reasoning_effort_switch(c):
+        if getattr(bridge.agent, "is_running", False) or bridge._is_consuming():
+            bridge.emit({"type": "error", "code": "busy", "message": "agent is running"})
+        else:
+            try:
+                with backend_output_redirect():
+                    result = bridge.agent.select_reasoning_effort(str(c.get("effort") or ""))
+                bridge.emit({
+                    "type": "reasoning_effort_switch_result",
+                    "ok": bool(result.get("ok")),
+                    "message": str(result.get("message") or result.get("effort") or ""),
+                })
+            except Exception as exc:
+                bridge.emit({"type": "error", "code": "reasoning_effort_switch_failed", "message": str(exc)})
+        bridge.model_status()
+
+    def _wf_view(method):
+        def _handler(c):
+            run_id = str(_cmd_arg(c, "runId", "run_id"))
+            source_path = str(c.get("sourcePath") or "") or None
+            if c.get("includeLegacy") or source_path:
+                method(run_id, include_legacy=bool(c.get("includeLegacy")), source_path=source_path)
+            else:
+                method(run_id)
+        return _handler
+
+    routes: dict[str, Callable[[dict[str, Any]], Any]] = {
+        "submit": _submit,
+        "queue_prompt": lambda c: bridge.queue_prompt(str(c.get("text") or "")),
+        "stop": lambda _c: bridge.abort_current_turn(),
+        "new_session": lambda _c: bridge.new_session(),
+        "list_resume_sessions": lambda c: bridge.list_resume_sessions(include_legacy=True) if c.get("includeLegacy") else bridge.list_resume_sessions(),
+        "resume_session": lambda c: bridge.resume_session(str(c.get("id") or "")),
+        "resume_session_index": lambda c: bridge.resume_session_by_index(int(c.get("index") or 0), include_legacy=True) if c.get("includeLegacy") else bridge.resume_session_by_index(int(c.get("index") or 0)),
+        "rewind": lambda c: bridge.rewind(int(c.get("taskId") or 0)),
+        "mcp_status": lambda _c: bridge.mcp_status(),
+        "mcp_watch_start": lambda _c: bridge.start_mcp_status_watch(),
+        "mcp_reconnect": lambda c: bridge.mcp_reconnect(str(c.get("server") or "")),
+        "mcp_enable": lambda c: bridge.mcp_enable(str(c.get("server") or "")),
+        "mcp_disable": lambda c: bridge.mcp_disable(str(c.get("server") or "")),
+        "model_status": lambda _c: bridge.model_status(),
+        "model_switch": _model_switch,
+        "reasoning_effort_switch": _reasoning_effort_switch,
+        "permission_status": lambda _c: bridge.permission_status(),
+        "set_permission_mode": lambda c: bridge.permission_switch(str(c.get("mode") or ""), persist=bool(c.get("persist"))),
+        "permission_response": lambda c: bridge.permission_response(str(_cmd_arg(c, "requestId", "request_id")), str(c.get("decision") or "")),
+        "goal_command": lambda c: bridge.goal_command(str(c.get("text") or "")),
+        "question_response": lambda c: bridge.question_response(str(_cmd_arg(c, "requestId", "request_id")), c.get("answers") or c.get("payload") or {}, cancelled=bool(c.get("cancelled")), reason=str(c.get("reason") or "")),
+        "goal_proposal_response": lambda c: bridge.goal_proposal_response(str(_cmd_arg(c, "requestId", "request_id")), str(c.get("decision") or "")),
+        "skill_status": lambda _c: bridge.skill_status(),
+        "skill_invoke": lambda c: bridge.skill_invoke(str(c.get("skill") or ""), str(c.get("args") or "")),
+        "compact": lambda c: bridge.compact(str(c.get("instructions") or "")),
+        "workflow_draft": lambda c: bridge.workflow_draft(str(c.get("script") or "")),
+        "workflow_approve": lambda c: bridge.workflow_approve(str(_cmd_arg(c, "runId", "run_id")), args=c.get("args"), timeout_seconds=_cmd_timeout(c)),
+        "workflow_resume": lambda c: bridge.workflow_resume(str(_cmd_arg(c, "runId", "run_id")), args=c.get("args"), timeout_seconds=_cmd_timeout(c)),
+        "workflow_save": lambda c: bridge.workflow_save(str(_cmd_arg(c, "runId", "run_id")), name=str(c.get("name") or "") or None, overwrite=bool(c.get("overwrite"))),
+        "workflow_run_named": lambda c: bridge.workflow_run_named(str(c.get("name") or ""), args=c.get("args"), timeout_seconds=_cmd_timeout(c)),
+        "workflow_named_list": lambda _c: bridge.workflow_named_list(),
+        "team_list": lambda _c: bridge.team_list(),
+        "hooks_status": lambda _c: bridge.hooks_status(),
+        "workflow_list": lambda c: bridge.workflow_list(include_legacy=True) if c.get("includeLegacy") else bridge.workflow_list(),
+        "workflow_detail": _wf_view(bridge.workflow_detail),
+        "workflow_progress": _wf_view(bridge.workflow_progress),
+        "workflow_deny": lambda c: bridge.workflow_deny(str(_cmd_arg(c, "runId", "run_id")), reason=str(c.get("reason") or "")),
+        "workflow_stop": lambda c: bridge.workflow_stop(str(_cmd_arg(c, "runId", "run_id")), reason=str(c.get("reason") or "")),
+    }
+    if cmd_type == "shutdown":
+        try:
+            bridge.agent.request_shutdown()
+        except Exception:
+            pass
+        bridge.stop()
+        try:
+            with backend_output_redirect():
+                from genericagent.mcp.runtime import reset_mcp_manager
+                reset_mcp_manager()
+        except Exception:
+            pass
+        return True
+    handler = routes.get(cmd_type)
+    if handler is not None:
+        handler(command)
+    else:
+        bridge.emit({"type": "error", "code": "unknown_command", "message": str(cmd_type)})
+    return False
+
+
 def run_jsonl_loop(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
-    # A fresh wheel install has no per-user runtime directory yet.  The bridge
-    # resolves its default workspace with strict=True, so create the runtime
-    # dirs before construction instead of requiring a prior Python command.
     ga_paths.ensure_runtime_dirs()
-    bridge = GenericAgentBridge(emit=make_stdout_emitter(stdout))
+    bridge = GenericAgentBridge(emit=make_stdout_emitter(stdout, pre_sanitized=True))
     bridge.emit({"type": "ready", "version": 1})
     bridge.emit_goal_snapshot()
     bridge.emit_goal_nudge_if_any()
@@ -3968,180 +4056,8 @@ def run_jsonl_loop(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> in
         except json.JSONDecodeError as exc:
             bridge.emit({"type": "error", "code": "bad_json", "message": str(exc)})
             continue
-        cmd_type = command.get("type")
-        if cmd_type == "submit":
-            images = command.get("images")
-            if images is not None and not isinstance(images, list):
-                images = []
-            bridge.submit(str(command.get("text") or ""), images=images)
-        elif cmd_type == "queue_prompt":
-            # Typed while a turn was running. The message is folded into that turn at
-            # the next tool boundary (core/loop.py), so it reaches the model without
-            # starting a second turn.
-            bridge.queue_prompt(str(command.get("text") or ""))
-        elif cmd_type == "stop":
-            bridge.abort_current_turn()
-        elif cmd_type == "new_session":
-            bridge.new_session()
-        elif cmd_type == "list_resume_sessions":
-            if command.get("includeLegacy"):
-                bridge.list_resume_sessions(include_legacy=True)
-            else:
-                bridge.list_resume_sessions()
-        elif cmd_type == "resume_session":
-            bridge.resume_session(str(command.get("id") or ""))
-        elif cmd_type == "resume_session_index":
-            if command.get("includeLegacy"):
-                bridge.resume_session_by_index(int(command.get("index") or 0), include_legacy=True)
-            else:
-                bridge.resume_session_by_index(int(command.get("index") or 0))
-        elif cmd_type == "rewind":
-            bridge.rewind(int(command.get("taskId") or 0))
-        elif cmd_type == "mcp_status":
-            bridge.mcp_status()
-        elif cmd_type == "mcp_watch_start":
-            bridge.start_mcp_status_watch()
-        elif cmd_type == "mcp_reconnect":
-            bridge.mcp_reconnect(str(command.get("server") or ""))
-        elif cmd_type == "mcp_enable":
-            bridge.mcp_enable(str(command.get("server") or ""))
-        elif cmd_type == "mcp_disable":
-            bridge.mcp_disable(str(command.get("server") or ""))
-        elif cmd_type == "model_status":
-            bridge.model_status()
-        elif cmd_type == "model_switch":
-            selector = str(command.get("selector") or "")
-            if command.get("reasoningEffort") is None:
-                bridge.model_switch(selector)
-            else:
-                bridge.model_switch(
-                    selector,
-                    reasoning_effort=str(command.get("reasoningEffort")).strip().lower(),
-                )
-        elif cmd_type == "reasoning_effort_switch":
-            if getattr(bridge.agent, "is_running", False) or bridge._is_consuming():
-                bridge.emit({"type": "error", "code": "busy", "message": "agent is running"})
-            else:
-                try:
-                    with backend_output_redirect():
-                        result = bridge.agent.select_reasoning_effort(str(command.get("effort") or ""))
-                    bridge.emit({
-                        "type": "reasoning_effort_switch_result",
-                        "ok": bool(result.get("ok")),
-                        "message": str(result.get("message") or result.get("effort") or ""),
-                    })
-                except Exception as exc:
-                    bridge.emit({"type": "error", "code": "reasoning_effort_switch_failed", "message": str(exc)})
-            bridge.model_status()
-        elif cmd_type == "permission_status":
-            bridge.permission_status()
-        elif cmd_type == "set_permission_mode":
-            bridge.permission_switch(
-                str(command.get("mode") or ""),
-                persist=bool(command.get("persist")),
-            )
-        elif cmd_type == "permission_response":
-            bridge.permission_response(
-                str(command.get("requestId") or command.get("request_id") or ""),
-                str(command.get("decision") or ""),
-            )
-        elif cmd_type == "goal_command":
-            bridge.goal_command(str(command.get("text") or ""))
-        elif cmd_type == "question_response":
-            bridge.question_response(
-                str(command.get("requestId") or command.get("request_id") or ""),
-                command.get("answers") or command.get("payload") or {},
-                cancelled=bool(command.get("cancelled")),
-                reason=str(command.get("reason") or ""),
-            )
-        elif cmd_type == "goal_proposal_response":
-            bridge.goal_proposal_response(
-                str(command.get("requestId") or command.get("request_id") or ""),
-                str(command.get("decision") or ""),
-            )
-        elif cmd_type == "skill_status":
-            bridge.skill_status()
-        elif cmd_type == "skill_invoke":
-            bridge.skill_invoke(str(command.get("skill") or ""), str(command.get("args") or ""))
-        elif cmd_type == "compact":
-            bridge.compact(str(command.get("instructions") or ""))
-        elif cmd_type == "workflow_draft":
-            bridge.workflow_draft(str(command.get("script") or ""))
-        elif cmd_type == "workflow_approve":
-            raw_timeout = command.get("timeoutSeconds") or command.get("timeout_seconds")
-            timeout_seconds = float(raw_timeout) if raw_timeout is not None else None
-            bridge.workflow_approve(str(command.get("runId") or command.get("run_id") or ""), args=command.get("args"), timeout_seconds=timeout_seconds)
-        elif cmd_type == "workflow_resume":
-            raw_timeout = command.get("timeoutSeconds") or command.get("timeout_seconds")
-            timeout_seconds = float(raw_timeout) if raw_timeout is not None else None
-            bridge.workflow_resume(str(command.get("runId") or command.get("run_id") or ""), args=command.get("args"), timeout_seconds=timeout_seconds)
-        elif cmd_type == "workflow_save":
-            bridge.workflow_save(
-                str(command.get("runId") or command.get("run_id") or ""),
-                name=str(command.get("name") or "") or None,
-                overwrite=bool(command.get("overwrite")),
-            )
-        elif cmd_type == "workflow_run_named":
-            raw_timeout = command.get("timeoutSeconds") or command.get("timeout_seconds")
-            timeout_seconds = float(raw_timeout) if raw_timeout is not None else None
-            bridge.workflow_run_named(
-                str(command.get("name") or ""),
-                args=command.get("args"),
-                timeout_seconds=timeout_seconds,
-            )
-        elif cmd_type == "workflow_named_list":
-            bridge.workflow_named_list()
-        elif cmd_type == "team_list":
-            bridge.team_list()
-        elif cmd_type == "hooks_status":
-            bridge.hooks_status()
-        elif cmd_type == "workflow_list":
-            if command.get("includeLegacy"):
-                bridge.workflow_list(include_legacy=True)
-            else:
-                bridge.workflow_list()
-        elif cmd_type == "workflow_detail":
-            run_id = str(command.get("runId") or command.get("run_id") or "")
-            source_path = str(command.get("sourcePath") or "") or None
-            if command.get("includeLegacy") or source_path:
-                bridge.workflow_detail(
-                    run_id,
-                    include_legacy=bool(command.get("includeLegacy")),
-                    source_path=source_path,
-                )
-            else:
-                bridge.workflow_detail(run_id)
-        elif cmd_type == "workflow_progress":
-            run_id = str(command.get("runId") or command.get("run_id") or "")
-            source_path = str(command.get("sourcePath") or "") or None
-            if command.get("includeLegacy") or source_path:
-                bridge.workflow_progress(
-                    run_id,
-                    include_legacy=bool(command.get("includeLegacy")),
-                    source_path=source_path,
-                )
-            else:
-                bridge.workflow_progress(run_id)
-        elif cmd_type == "workflow_deny":
-            bridge.workflow_deny(str(command.get("runId") or command.get("run_id") or ""), reason=str(command.get("reason") or ""))
-        elif cmd_type == "workflow_stop":
-            bridge.workflow_stop(str(command.get("runId") or command.get("run_id") or ""), reason=str(command.get("reason") or ""))
-        elif cmd_type == "shutdown":
-            try:
-                bridge.agent.request_shutdown()
-            except Exception:
-                pass
-            bridge.stop()
-            try:
-                with backend_output_redirect():
-                    from genericagent.mcp.runtime import reset_mcp_manager
-
-                    reset_mcp_manager()
-            except Exception:
-                pass
+        if _dispatch_jsonl_command(bridge, command):
             return 0
-        else:
-            bridge.emit({"type": "error", "code": "unknown_command", "message": str(cmd_type)})
     try:
         bridge.agent.request_shutdown()
     except Exception:

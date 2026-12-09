@@ -994,16 +994,47 @@ def _truncate_loaded_turns(turns, ui_messages, keep_turns):
     del ui_messages[keep_messages:]
 
 
-def load_v1_readonly(path):
-    p = Path(path)
-    warnings = []
-    session_id = ""
+def _replay_v1_events(events, *, clear_turns_on_compact: bool = False):
+    """统一回放 v1 历史事件，供 load_v1_readonly 与 _load_v1_source_state 共用。"""
     turns = []
     ui_messages = []
     backend_history = []
-    last_seq = 0
+    for event in events:
+        if not isinstance(event, dict) or event.get("version") != 1:
+            continue
+        kind = event.get("type")
+        if kind == "turn":
+            turn = TranscriptTurn(
+                turn_id=int(event.get("turn_id") or len(turns) + 1),
+                user_text=str(event.get("user_text") or ""),
+                assistant_text=str(event.get("assistant_text") or ""),
+                backend_history_before=copy.deepcopy(event.get("backend_history_before") or []),
+                backend_history_after=copy.deepcopy(event.get("backend_history_after") or []),
+            )
+            keep_turns = _find_turn_count_for_backend_history(turns, turn.backend_history_before) if backend_history else None
+            if keep_turns is not None and keep_turns < len(turns):
+                _truncate_loaded_turns(turns, ui_messages, keep_turns)
+            _append_loaded_turn(turns, ui_messages, turn)
+            backend_history = copy.deepcopy(turn.backend_history_after)
+        elif kind == "compact":
+            if clear_turns_on_compact:
+                turns = []
+                ui_messages = []
+            backend_history = copy.deepcopy(event.get("backend_history_after") or [])
+        elif kind == "rewind":
+            _truncate_loaded_turns(turns, ui_messages, int(event.get("keep_turns") or 0))
+            backend_history = copy.deepcopy(event.get("backend_history_after") or [])
+    return turns, ui_messages, backend_history
+
+
+def load_v1_readonly(path):
+    p = Path(path)
     if not p.exists():
         raise FileNotFoundError(str(path))
+    warnings = []
+    parsed_events = []
+    session_id = ""
+    last_seq = 0
     for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if not line.strip():
             continue
@@ -1015,31 +1046,12 @@ def load_v1_readonly(path):
         if not isinstance(event, dict) or event.get("version") != 1:
             warnings.append(f"line {lineno}: unsupported v1 event")
             continue
+        parsed_events.append(event)
         session_id = event.get("session_id") or session_id
         seq = event.get("seq")
         if isinstance(seq, int) and seq > last_seq:
             last_seq = seq
-        if event.get("type") == "turn":
-            turn = TranscriptTurn(
-                turn_id=int(event.get("turn_id") or len(turns) + 1),
-                user_text=str(event.get("user_text") or ""),
-                assistant_text=str(event.get("assistant_text") or ""),
-                backend_history_before=copy.deepcopy(event.get("backend_history_before") or []),
-                backend_history_after=copy.deepcopy(event.get("backend_history_after") or []),
-            )
-            keep_turns = None
-            if backend_history:
-                keep_turns = _find_turn_count_for_backend_history(turns, turn.backend_history_before)
-            if keep_turns is not None and keep_turns < len(turns):
-                _truncate_loaded_turns(turns, ui_messages, keep_turns)
-            _append_loaded_turn(turns, ui_messages, turn)
-            backend_history = copy.deepcopy(turn.backend_history_after)
-        elif event.get("type") == "compact":
-            backend_history = copy.deepcopy(event.get("backend_history_after") or [])
-        elif event.get("type") == "rewind":
-            keep_turns = int(event.get("keep_turns") or 0)
-            _truncate_loaded_turns(turns, ui_messages, keep_turns)
-            backend_history = copy.deepcopy(event.get("backend_history_after") or [])
+    turns, ui_messages, backend_history = _replay_v1_events(parsed_events)
     preview = next((t.user_text.strip() for t in turns if t.user_text.strip()), "")
     stat = p.stat()
     return LoadedSession(
@@ -1055,7 +1067,7 @@ def load_v1_readonly(path):
         last_seq=last_seq,
         resumed_from_v1=True,
         branch_rounds=len(turns),
-        identity=_identity_from_events(_transcript_events(p)),
+        identity=_identity_from_events(parsed_events),
     )
 
 
@@ -1140,34 +1152,7 @@ def _transcript_events(path):
 
 def _load_v1_source_state(branch_events):
     """Replay immutable v1 source events into turns and backend history."""
-    turns = []
-    backend_history = []
-    for event in branch_events:
-        if event.get("version") != 1:
-            continue
-        kind = event.get("type")
-        if kind == "turn":
-            turn = TranscriptTurn(
-                turn_id=int(event.get("turn_id") or len(turns) + 1),
-                user_text=str(event.get("user_text") or ""),
-                assistant_text=str(event.get("assistant_text") or ""),
-                backend_history_before=copy.deepcopy(event.get("backend_history_before") or []),
-                backend_history_after=copy.deepcopy(event.get("backend_history_after") or []),
-            )
-            keep = None
-            if backend_history:
-                keep = _find_turn_count_for_backend_history(turns, turn.backend_history_before)
-            if keep is not None and keep < len(turns):
-                del turns[keep:]
-            turns.append(turn)
-            backend_history = copy.deepcopy(turn.backend_history_after)
-        elif kind == "compact":
-            turns = []
-            backend_history = copy.deepcopy(event.get("backend_history_after") or [])
-        elif kind == "rewind":
-            keep = max(0, min(int(event.get("keep_turns") or 0), len(turns)))
-            del turns[keep:]
-            backend_history = copy.deepcopy(event.get("backend_history_after") or [])
+    turns, _ui, backend_history = _replay_v1_events(branch_events, clear_turns_on_compact=True)
     return turns, backend_history
 
 

@@ -2835,7 +2835,7 @@ export function App({
     ))
     : 0
   const keepLatestTaskActive = state.status === 'running' || state.status === 'stopping'
-  const projectActiveTail = process.env.GA_LIVE_TRANSCRIPT_RENDER === 'active_tail'
+  const projectActiveTail = process.env.GA_LIVE_TRANSCRIPT_RENDER !== 'full'
   const previousPartition = useRef<MessagePartition>()
   const messagePartition = useMemo(() => (
     splitStaticAndActiveMessages(state.messages, { keepLatestTaskActive }, projectActiveTail ? previousPartition.current : undefined)
@@ -2858,14 +2858,15 @@ export function App({
   ), [expandedTools, messagePartition.staticMessages, metrics.canvasColumns, fullscreen, projectActiveTail, theme])
   const staticTranscriptRows = staticTranscript.rows
   const activeTranscriptRows = useMemo(() => (
-    fullscreen
+    fullscreen && !projectActiveTail
       ? []
       : wrapTranscriptLines(transcriptLinesWithChannel(messagePartition.activeMessages, {
           expandedTools,
           theme,
           initialChannel: staticTranscript.channel,
+          previousLine: staticTranscript.previousLine,
         }).lines, transcriptContentColumns(metrics.canvasColumns))
-  ), [expandedTools, messagePartition.activeMessages, metrics.canvasColumns, fullscreen, staticTranscript.channel, theme])
+  ), [expandedTools, messagePartition.activeMessages, metrics.canvasColumns, fullscreen, projectActiveTail, staticTranscript.channel, staticTranscript.previousLine, theme])
   const inlineMessageViewportPlan = useMemo(() => (
     planMessageViewport({
       hasStaticMessages: staticTranscriptRows.length > 0,
@@ -2890,14 +2891,9 @@ export function App({
 
   const transcriptRows = useMemo(() => (
     projectActiveTail
-      ? staticTranscriptRows.concat(wrapTranscriptLines(transcriptLinesWithChannel(messagePartition.activeMessages, {
-          expandedTools,
-          theme,
-          initialChannel: staticTranscript.channel,
-          previousLine: staticTranscript.previousLine,
-        }).lines, transcriptContentColumns(metrics.canvasColumns)))
+      ? staticTranscriptRows.concat(activeTranscriptRows)
       : wrapTranscriptLines(transcriptLines(state.messages, { expandedTools, theme }), transcriptContentColumns(metrics.canvasColumns))
-  ), [projectActiveTail, staticTranscript, staticTranscriptRows, messagePartition.activeMessages, state.messages, expandedTools, metrics.canvasColumns, theme])
+  ), [projectActiveTail, staticTranscriptRows, activeTranscriptRows, state.messages, expandedTools, metrics.canvasColumns, theme])
   const previousTranscriptTotalRows = transcriptRowsRef.current.totalRows
   const historyReplacementScrollOffset = fullscreen && pendingHistoryReplacementScrollRef.current
     ? scrollOffsetForHistoryReplacement(transcriptRows.length, metrics.messageRows)
