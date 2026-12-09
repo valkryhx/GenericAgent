@@ -94,8 +94,6 @@ packages = [
     "genericagent.workflow",
     "genericagent.workflow.js",
     "frontends",
-    "frontends.acp",
-    "frontends.common",
     "frontends.ink",
     "frontends.ink.ui",
     "frontends.ink.ui.src",

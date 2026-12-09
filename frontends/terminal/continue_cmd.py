@@ -326,6 +326,66 @@ def format_list(sessions, limit=20):
         lines.append(f'{i}. `{_rel_time(mtime)}` · **{n} 轮** · {preview}')
     return '\n'.join(lines)
 
+_FILE_HINT = "If you need to show files to user, use [FILE:filepath] in your response."
+_HISTORY_RE = re.compile(r"<history>\s*(.*?)\s*</history>", re.DOTALL)
+
+
+def _restore_text_pairs(content):
+    users = re.findall(r"=== USER ===\n(.+?)(?==== |$)", content, re.DOTALL)
+    resps = re.findall(r"=== Response ===.*?\n(.+?)(?==== Prompt|$)", content, re.DOTALL)
+    restored = []
+    for u, r in zip(users, resps):
+        u, r = u.strip(), r.strip()[:500]
+        if u and r:
+            restored.extend([f"[USER]: {u}", f"[Agent] {r}"])
+    return restored
+
+
+def _restore_native_history(content):
+    pairs = _pairs(content)
+    if not pairs:
+        return []
+    for prompt_body, response_body in reversed(pairs):
+        try:
+            prompt = json.loads(prompt_body)
+        except Exception:
+            continue
+        if not isinstance(prompt, dict) or prompt.get("role") != "user" or not isinstance(prompt.get("content"), list):
+            continue
+        prompt_text = "\n".join(
+            b.get("text", "") for b in prompt["content"]
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip()
+        ).strip()
+        m_hist = _HISTORY_RE.search(prompt_text)
+        restored = [
+            ln.strip() for ln in (m_hist.group(1).splitlines() if m_hist else [])
+            if ln.strip().startswith(("[USER]: ", "[Agent] "))
+        ]
+        summary = ""
+        try:
+            blocks = ast.literal_eval((response_body or "").strip())
+            if isinstance(blocks, list):
+                joined = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+                m_sum = _SUMMARY_RE.search(joined)
+                summary = (m_sum.group(1).strip() if m_sum else "")[:500]
+        except Exception:
+            pass
+        if restored:
+            line = f"[Agent] {summary}" if summary else ""
+            if line and restored[-1] != line:
+                restored.append(line)
+            return restored
+        user_text = prompt_text
+        if user_text and "<history>" not in user_text and not user_text.startswith("### [WORKING MEMORY]"):
+            if user_text.startswith(_FILE_HINT):
+                user_text = user_text[len(_FILE_HINT):].lstrip()
+            if "### 用户当前消息" in user_text:
+                user_text = user_text.split("### 用户当前消息", 1)[-1].strip()
+            if user_text and summary:
+                return [f"[USER]: {user_text}", f"[Agent] {summary}"]
+    return []
+
+
 def restore(agent, path):
     """Restore session at path. Returns (msg, is_full)."""
     if session_transcript is not None and session_transcript.is_transcript_path(path):
@@ -346,7 +406,6 @@ def restore(agent, path):
         agent.abort()
         _replace_backend_history(agent, history)
         return f'✓ 已恢复 {len(pairs)} 轮完整对话（{name}）\n(已写入 backend.history，可直接继续)', True
-    from frontends.common.chatapp_common import _restore_native_history, _restore_text_pairs
     summary = _restore_text_pairs(content) or _restore_native_history(content)
     if not summary: return f'✗ {name} 无法解析（非 native 且无摘要可提取）', False
     agent.abort()

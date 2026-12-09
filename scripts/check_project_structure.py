@@ -38,26 +38,7 @@ def path_guess_findings() -> list[str]:
 
 
 CANONICAL_FRONTEND_MODULES = {
-    'frontends/common/chatapp_common.py',
-    'frontends/common/tui_input_history.py',
-    'frontends/terminal/btw_cmd.py',
     'frontends/terminal/continue_cmd.py',
-    'frontends/terminal/export_cmd.py',
-    'frontends/terminal/tuiapp.py',
-    'frontends/terminal/tuiapp_v2.py',
-    'frontends/desktop/qtapp.py',
-    'frontends/desktop/fsapp.py',
-    'frontends/desktop/desktop_pet.pyw',
-    'frontends/desktop/desktop_pet_v2.pyw',
-    'frontends/web/stapp.py',
-    'frontends/web/stapp2.py',
-    'frontends/bots/tgapp.py',
-    'frontends/bots/qqapp.py',
-    'frontends/bots/dcapp.py',
-    'frontends/bots/dingtalkapp.py',
-    'frontends/bots/wechatapp.py',
-    'frontends/bots/wecomapp.py',
-    'frontends/acp/genericagent_acp_bridge.py',
 }
 
 
