@@ -1,4 +1,4 @@
-import json, re, os, queue, sys, threading, time
+import concurrent.futures, hashlib, json, re, os, queue, sys, threading, time
 from genericagent.core.errors import ContextOverflowError
 
 from genericagent.core.tool_results.budget import budget_tool_result
@@ -86,7 +86,25 @@ def get_pretty_json(data):
 #
 # file_glob / file_grep are pure reads: they walk the tree, touch no handler
 # state, and do not change cwd, so overlapping them is safe.
-_PARALLEL_SAFE_TOOLS = frozenset({"file_read", "file_glob", "file_grep"})
+_PARALLEL_SAFE_TOOLS = frozenset({
+    "file_read", "file_glob", "file_grep",
+    "list_agents", "read_agent_result", "task_list", "task_get", "team_status",
+    "web_fetch",
+})
+_PATH_SCOPED_WRITE_TOOLS = frozenset({"file_patch", "file_write", "file_multi_patch"})
+_TOOL_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_TOOL_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_tool_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _TOOL_EXECUTOR
+    if _TOOL_EXECUTOR is None:
+        with _TOOL_EXECUTOR_LOCK:
+            if _TOOL_EXECUTOR is None:
+                _TOOL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="ga-tool"
+                )
+    return _TOOL_EXECUTOR
 
 
 def _tool_execution_mode(tool_name):
@@ -97,16 +115,149 @@ def _tool_execution_mode(tool_name):
     return "parallel" if name in _PARALLEL_SAFE_TOOLS else "sequential"
 
 
+def _normalized_tool_path(tc) -> str | None:
+    args = tc.get("args") if isinstance(tc, dict) else None
+    if not isinstance(args, dict):
+        return None
+    raw = args.get("path")
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return os.path.normcase(os.path.normpath(raw.strip()))
+    except Exception:
+        return raw.strip()
+
+
 def _batch_tool_calls(tool_calls):
-    """Group consecutive tool calls that share an execution mode."""
+    """Resource-conflict-aware DAG wave builder.
+
+    Pure-read tools and path-scoped file writes (`file_patch`/`file_write`/`file_multi_patch`)
+    operating on pairwise-disjoint paths overlap in the same parallel wave, while any
+    RAW/WAR/WAW conflict on the same path or any exclusive tool starts a new ordered wave.
+    """
     batches = []
+    cur_mode = None
+    cur_items = []
+    cur_reads: set[str] = set()
+    cur_writes: set[str] = set()
+
+    def _flush():
+        nonlocal cur_mode, cur_items, cur_reads, cur_writes
+        if cur_items:
+            batches.append((cur_mode, cur_items))
+        cur_mode = None
+        cur_items = []
+        cur_reads = set()
+        cur_writes = set()
+
     for index, tc in enumerate(tool_calls):
-        mode = _tool_execution_mode(tc.get("tool_name"))
-        if batches and batches[-1][0] == mode:
-            batches[-1][1].append((index, tc))
+        name = str(tc.get("tool_name") or "")
+        base_mode = _tool_execution_mode(name)
+        tpath = _normalized_tool_path(tc)
+        is_scoped_write = name in _PATH_SCOPED_WRITE_TOOLS and bool(tpath)
+        if base_mode == "parallel":
+            # A read conflicts with a prior write to the same path (RAW)
+            if cur_mode == "parallel" and (not tpath or tpath not in cur_writes):
+                cur_items.append((index, tc))
+                if tpath:
+                    cur_reads.add(tpath)
+            else:
+                _flush()
+                cur_mode = "parallel"
+                cur_items = [(index, tc)]
+                if tpath:
+                    cur_reads.add(tpath)
+        elif is_scoped_write:
+            # A path-scoped write conflicts with any prior read or write to the same path (WAR/WAW)
+            if cur_mode == "parallel" and tpath not in cur_reads and tpath not in cur_writes:
+                cur_items.append((index, tc))
+                cur_writes.add(tpath)
+            else:
+                _flush()
+                cur_mode = "parallel"
+                cur_items = [(index, tc)]
+                cur_writes.add(tpath)
         else:
-            batches.append((mode, [(index, tc)]))
+            if cur_mode == "sequential":
+                cur_items.append((index, tc))
+            else:
+                _flush()
+                cur_mode = "sequential"
+                cur_items = [(index, tc)]
+    _flush()
     return batches
+
+
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _parse_tool_call_arguments(raw_arguments) -> dict:
+    """Safely parse LLM tool call arguments with lightweight JSON self-repair."""
+    if isinstance(raw_arguments, dict):
+        return dict(raw_arguments)
+    raw = str(raw_arguments or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"_value": parsed}
+    except Exception:
+        pass
+    # Lightweight deterministic repair: strip trailing commas before } or ]
+    cleaned = _TRAILING_COMMA_RE.sub(r"\1", raw)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return {"_raw": raw}
+
+
+class _DoomLoopGuard:
+    """Detect identical failing tool calls and trip a circuit breaker on the 3rd repeat."""
+
+    def __init__(self, trip_threshold: int = 3):
+        self.trip_threshold = max(2, int(trip_threshold))
+        self._fail_streaks: dict[str, int] = {}
+
+    @staticmethod
+    def _signature(tool_name: str, args: dict) -> str:
+        clean = {k: v for k, v in (args or {}).items() if not str(k).startswith("_")}
+        raw = json.dumps(clean, ensure_ascii=False, sort_keys=True, default=str)
+        return f"{tool_name}:{hashlib.sha256(raw.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+
+    @staticmethod
+    def _is_error_outcome(outcome) -> bool:
+        if outcome is None:
+            return False
+        data = getattr(outcome, "data", None)
+        if isinstance(data, dict):
+            if str(data.get("status", "")).lower() == "error":
+                return True
+            if data.get("tool_error"):
+                return True
+        if isinstance(data, str) and data.lstrip().startswith(("[Error]", "Error:")):
+            return True
+        return False
+
+    def should_block(self, tool_name: str, args: dict) -> tuple[bool, int]:
+        if tool_name in ("no_tool", "ask_user", "ask_user_question"):
+            return False, 0
+        sig = self._signature(tool_name, args)
+        count = self._fail_streaks.get(sig, 0)
+        return count >= (self.trip_threshold - 1), count
+
+    def observe(self, tool_name: str, args: dict, outcome) -> int:
+        if tool_name in ("no_tool", "ask_user", "ask_user_question"):
+            return 0
+        sig = self._signature(tool_name, args)
+        if self._is_error_outcome(outcome):
+            cnt = self._fail_streaks.get(sig, 0) + 1
+            self._fail_streaks[sig] = cnt
+            return cnt
+        self._fail_streaks.pop(sig, None)
+        return 0
 
 
 def _tool_header(tool_name, args, verbose):
@@ -217,11 +368,8 @@ def _run_parallel_tools(handler, response, batch, tool_num, verbose):
         except BaseException as e:  # re-raised on the agent thread below
             sink.put(("error", index, e))
 
-    threads = []
-    for index, tool_call in batch:
-        thread = threading.Thread(target=worker, args=(index, tool_call), name=f"ga-tool-{index}", daemon=True)
-        thread.start()
-        threads.append(thread)
+    executor = _get_tool_executor()
+    futures = [executor.submit(worker, index, tool_call) for index, tool_call in batch]
 
     pending = {index for index, _ in batch}
     outcomes = {}; failures = {}
@@ -249,8 +397,11 @@ def _run_parallel_tools(handler, response, batch, tool_num, verbose):
         else:
             failures[index] = payload
             pending.discard(index)
-    for thread in threads:
-        thread.join(timeout=1.0)
+    for fut in futures:
+        try:
+            fut.result(timeout=1.0)
+        except Exception:
+            pass
     for index in sorted(failures):
         raise failures[index]
     # Returned (not yielded) so callers can use ``yield from`` and still receive
@@ -404,6 +555,29 @@ def _compact_after_overflow(handler):
     return bool(getattr(result, "ok", False))
 
 
+def _proactive_in_turn_microcompact(client) -> int:
+    """回合内主动微压缩：在长任务撞上硬裁剪前，无损清理旧大 tool_result 正文以释放上下文。"""
+    backend = getattr(client, "backend", None)
+    history = getattr(backend, "history", None)
+    if not isinstance(history, list) or len(history) <= 12:
+        return 0
+    soft_limit = int(getattr(backend, "auto_compact_tokens", 0) or 0)
+    if soft_limit <= 0:
+        return 0
+    try:
+        from genericagent.core import tokens as token_meter
+        from genericagent.llm.core import compress_history_tags
+
+        est = token_meter.estimate_context_tokens(history, getattr(backend, "last_usage_tokens", None))
+        if est >= int(soft_limit * 0.85):
+            before = len(history)
+            compress_history_tags(history, keep_recent=10)
+            return before
+    except Exception:
+        return 0
+    return 0
+
+
 def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema, max_turns=40, verbose=True, initial_user_content=None):
     messages = [
         {"role": "system", "content": system_prompt},
@@ -416,12 +590,15 @@ def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema, 
     # them.
     pending_notification_ack = None
     trace_latency = os.environ.get("GA_LATENCY_TRACE") == "1"
+    doom_guard = _DoomLoopGuard(trip_threshold=3)
     while turn < handler.max_turns:
         turn += 1; turnstr = f'LLM Running (Step {turn}) ...'
         if handler.parent.task_dir: turnstr = f'Step {turn} ...'
         if verbose: turnstr = f'**{turnstr}**'
         yield f"\n\n{turnstr}\n\n"
-        if turn%10 == 0: client.last_tools = ''  # 每10轮重置一次工具描述，避免上下文过大导致的模型性能下降
+        # 不再每 10 轮强行清空 client.last_tools，保护 Prompt Cache 前缀稳定命中
+        if turn >= 4:
+            _proactive_in_turn_microcompact(client)
         response = None
         history_len = len(_history_list(client) or [])
         saved_last_tools = getattr(client, "last_tools", "")
@@ -467,54 +644,75 @@ def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema, 
 
 
         prepare_start = time.perf_counter() if trace_latency else 0.0
-        if not response.tool_calls: tool_calls = [{'tool_name': 'no_tool', 'args': {}}]
-        else: tool_calls = [{'tool_name': tc.function.name, 'args': json.loads(tc.function.arguments), 'id': tc.id}
-                          for tc in response.tool_calls]
-       
+        if not response.tool_calls:
+            tool_calls = [{'tool_name': 'no_tool', 'args': {}}]
+        else:
+            tool_calls = [
+                {'tool_name': tc.function.name, 'args': _parse_tool_call_arguments(tc.function.arguments), 'id': tc.id}
+                for tc in response.tool_calls
+            ]
+
         tool_results = []; next_prompts = set(); exit_reason = {}
         handler.current_turn = turn
         tool_num = len(tool_calls)
-        batches = _batch_tool_calls(tool_calls)
+        # 前置中间件：统一拦截损坏/截断的 `_raw` 参数以及 Doom-Loop 熔断，避免无效工具执行与参数静默穿透
+        executable_calls = []
+        intercepted_outcomes: dict[int, tuple[dict, StepOutcome]] = {}
+        for idx, tc in enumerate(tool_calls):
+            tname = str(tc.get("tool_name") or "")
+            targs = tc.get("args") or {}
+            if isinstance(targs, dict) and "_raw" in targs and tname != "spawn_agent":
+                raw_preview = str(targs.get("_raw") or "")[:240]
+                err_msg = (
+                    f"工具 `{tname}` 参数 JSON 格式损坏或被输出长度截断（_raw 预览: {raw_preview!r}）。"
+                    "请缩小单次参数体积、拆分成更小的编辑步骤并确保输出合法 JSON 后重试。"
+                )
+                yield f"[Tool repair] {tname}: 参数 JSON 损坏/截断，已拦截\n"
+                intercepted_outcomes[idx] = (
+                    tc,
+                    StepOutcome({"status": "error", "msg": err_msg}, next_prompt=err_msg),
+                )
+                continue
+            blocked, fail_cnt = doom_guard.should_block(tname, targs)
+            if blocked:
+                trip_msg = (
+                    f"[Doom-Loop 熔断] 工具 `{tname}` 携带完全相同的参数已连续失败 {fail_cnt} 次，"
+                    "本次重复调用已被拦截。请停止原样重试：先用 file_read / file_grep / code_run 排查真实根因，再改用新方案。"
+                )
+                yield f"{trip_msg}\n"
+                intercepted_outcomes[idx] = (
+                    tc,
+                    StepOutcome({"status": "error", "msg": trip_msg, "doom_loop_blocked": True}, next_prompt=trip_msg),
+                )
+                continue
+            executable_calls.append((idx, tc))
+
+        batches = _batch_tool_calls([tc for _, tc in executable_calls])
+        orig_index_map = [idx for idx, _ in executable_calls]
         prepare_ms = (time.perf_counter() - prepare_start) * 1000 if trace_latency else 0.0
+        executed_map: dict[int, tuple[dict, Any]] = dict(intercepted_outcomes)
         for mode, batch in batches:
             batch_outcomes = []
             execution_start = time.perf_counter() if trace_latency else 0.0
-            if mode == 'parallel' and len(batch) > 1:
-                # Independent calls (MCP tools, reads) overlap instead of
-                # paying each other's latency one after another.
-                for ii, tc, outcome in (yield from _run_parallel_tools(handler, response, batch, tool_num, verbose)):
+            remapped_batch = [(orig_index_map[local_i], tc) for local_i, tc in batch]
+            if mode == 'parallel' and len(remapped_batch) > 1:
+                for ii, tc, outcome in (yield from _run_parallel_tools(handler, response, remapped_batch, tool_num, verbose)):
                     batch_outcomes.append((ii, tc, outcome))
             else:
-                for ii, tc in batch:
+                for ii, tc in remapped_batch:
                     outcome = yield from _run_single_tool(handler, response, tc, ii, tool_num, verbose)
                     batch_outcomes.append((ii, tc, outcome))
             packing_start = time.perf_counter() if trace_latency else 0.0
             for ii, tc, outcome in batch_outcomes:
-                tool_name, tid = tc.get('tool_name'), tc.get('id', '')
-                if outcome is None:
-                    continue
-                if outcome.should_exit:
-                    exit_reason = {'result': 'EXITED', 'data': outcome.data}; break
-                if not outcome.next_prompt:
-                    exit_reason = {'result': 'CURRENT_TASK_DONE', 'data': outcome.data}; break
-                if outcome.next_prompt.startswith('未知工具'): client.last_tools = ''
-                if outcome.data is not None and tool_name != 'no_tool':
-                    structured = type(outcome.data) in [dict, list]
-                    datastr = json.dumps(outcome.data, ensure_ascii=False, default=json_default) if structured else str(outcome.data)
-                    persist_key = str(tid or f"{tool_name}_{turn}_{ii}")
-                    try:
-                        datastr = budget_tool_result(
-                            handler,
-                            tool_name,
-                            persist_key,
-                            datastr,
-                            structured=structured,
-                        )
-                    except Exception:
-                        # Budgeting is an optimization, never a reason to abort a turn.
-                        pass
-                    tool_results.append({'tool_use_id': tid, 'content': datastr})
-                next_prompts.add(outcome.next_prompt)
+                tname = str(tc.get("tool_name") or "")
+                streak = doom_guard.observe(tname, tc.get("args") or {}, outcome)
+                if streak == doom_guard.trip_threshold - 1 and outcome is not None and outcome.next_prompt:
+                    outcome = StepOutcome(
+                        outcome.data,
+                        next_prompt=f"{outcome.next_prompt}\n[提示] `{tname}` 相同参数已连续失败 {streak} 次，请先诊断根因并修改参数，再原样重试将触发熔断。",
+                        should_exit=outcome.should_exit,
+                    )
+                executed_map[ii] = (tc, outcome)
             if trace_latency and response.tool_calls:
                 metrics = {
                     "stage": "tool_batch", "turn": turn, "calls": len(batch), "mode": mode,
@@ -526,8 +724,33 @@ def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema, 
                     print("[ga-latency] " + json.dumps(metrics), file=sys.stderr)
                 except (OSError, ValueError):
                     pass
-            if exit_reason:
-                break
+        for ii in sorted(executed_map):
+            tc, outcome = executed_map[ii]
+            tool_name, tid = tc.get('tool_name'), tc.get('id', '')
+            if outcome is None:
+                continue
+            if outcome.should_exit:
+                exit_reason = {'result': 'EXITED', 'data': outcome.data}; break
+            if not outcome.next_prompt:
+                exit_reason = {'result': 'CURRENT_TASK_DONE', 'data': outcome.data}; break
+            if outcome.next_prompt.startswith('未知工具'): client.last_tools = ''
+            if outcome.data is not None and tool_name != 'no_tool':
+                structured = type(outcome.data) in [dict, list]
+                datastr = json.dumps(outcome.data, ensure_ascii=False, default=json_default) if structured else str(outcome.data)
+                persist_key = str(tid or f"{tool_name}_{turn}_{ii}")
+                try:
+                    datastr = budget_tool_result(
+                        handler,
+                        tool_name,
+                        persist_key,
+                        datastr,
+                        structured=structured,
+                    )
+                except Exception:
+                    # Budgeting is an optimization, never a reason to abort a turn.
+                    pass
+                tool_results.append({'tool_use_id': tid, 'content': datastr})
+            next_prompts.add(outcome.next_prompt)
         if len(next_prompts) == 0 or exit_reason:
             # An explicit exit (EXITED) is a hard stop: never gate it. The
             # app-level turn-end Stop still fires as a fallback (e.g. beep).

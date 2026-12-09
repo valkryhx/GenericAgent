@@ -392,22 +392,90 @@ def expand_file_refs(text, base_dir=None, workspace_root=None):
         return ''.join(lines[start-1:end])
     return re.sub(pattern, replacer, text)
     
-def file_patch(path: str, old_content: str, new_content: str):
-    """在文件中寻找唯一的 old_content 块并替换为 new_content"""
+def _closest_patch_hint(full_text: str, old_content: str) -> str:
+    """当 file_patch 找不到精确匹配时，用 difflib 定位最接近行段以帮模型一次纠偏。"""
+    src_lines = full_text.splitlines()
+    needle_lines = old_content.splitlines()
+    if not src_lines or not needle_lines:
+        return ""
+    win = max(1, min(len(needle_lines), len(src_lines)))
+    needle_join = "\n".join(needle_lines[: min(len(needle_lines), 12)])
+    best_ratio = 0.0
+    best_idx = -1
+    step = 1 if len(src_lines) <= 600 else max(1, win // 2)
+    for i in range(0, len(src_lines) - win + 1, step):
+        cand = "\n".join(src_lines[i : i + min(win, 12)])
+        ratio = difflib.SequenceMatcher(None, needle_join, cand).quick_ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_idx = i
+    if best_idx < 0 or best_ratio < 0.35:
+        return ""
+    lo = max(0, best_idx - 1)
+    hi = min(len(src_lines), best_idx + min(win, 8) + 1)
+    snippet = "\n".join(f"{ln + 1}: {src_lines[ln]}" for ln in range(lo, hi))
+    return f"\n最接近位置（第 {lo + 1}-{hi} 行，相似度 {best_ratio:.2f}）：\n{snippet}"
+
+
+def file_patch(path: str, old_content: str, new_content: str, replace_all: bool = False):
+    """在文件中寻找唯一的 old_content 块并替换为 new_content（可选 replace_all，自适应 CRLF/LF 行尾）。"""
     path = str(Path(path).resolve())
     try:
         if not os.path.exists(path): return {"status": "error", "msg": "文件不存在"}
-        with open(path, 'r', encoding='utf-8') as f: full_text = f.read()
+        with open(path, 'r', encoding='utf-8', newline="") as f: raw_text = f.read()
         if not old_content: return {"status": "error", "msg": "old_content 为空，请确认 arguments"}
+        is_crlf = "\r\n" in raw_text and "\r\n" not in old_content
+        full_text = raw_text.replace("\r\n", "\n") if is_crlf else raw_text
         count = full_text.count(old_content)
-        if count == 0: return {"status": "error", "msg": "未找到匹配的旧文本块，建议：先用 file_read 确认当前内容，再分小段进行 patch。若多次失败则询问用户，严禁自行使用 overwrite 或代码替换。"}
-        if count > 1: return {"status": "error", "msg": f"找到 {count} 处匹配，无法确定唯一位置。请提供更长、更具体的旧文本块以确保唯一性。建议：包含上下文行来增强特征，或分小段逐个修改。"}
+        if count == 0:
+            hint = _closest_patch_hint(full_text, old_content)
+            return {"status": "error", "msg": "未找到匹配的旧文本块，建议：先用 file_read 确认当前内容，再分小段进行 patch。若多次失败则询问用户，严禁自行使用 overwrite 或代码替换。" + hint}
+        if count > 1 and not replace_all:
+            return {"status": "error", "msg": f"找到 {count} 处匹配，无法确定唯一位置。请提供更长、更具体的旧文本块以确保唯一性（或传 replace_all=true）。建议：包含上下文行来增强特征，或分小段逐个修改。"}
         updated_text = full_text.replace(old_content, new_content)
-        # newline="" keeps the bytes the model produced (LF) on every platform.
-        # Text mode would translate LF into CRLF on Windows.
+        if is_crlf:
+            updated_text = updated_text.replace("\r\n", "\n").replace("\n", "\r\n")
         with open(path, 'w', encoding='utf-8', newline="") as f: f.write(updated_text)
-        return {"status": "success", "msg": "文件局部修改成功"}
+        return {"status": "success", "msg": f"文件局部修改成功（替换 {count} 处）" if count > 1 else "文件局部修改成功"}
     except Exception as e: return {"status": "error", "msg": str(e)}
+
+
+def file_multi_patch(path: str, edits: list[dict]):
+    """单文件原子多块编辑：所有 edits 预校验通过后一次性落盘，任一块失败零脏写。"""
+    path = str(Path(path).resolve())
+    try:
+        if not os.path.exists(path):
+            return {"status": "error", "msg": "文件不存在"}
+        if not isinstance(edits, list) or not edits:
+            return {"status": "error", "msg": "edits 必须是非空列表"}
+        with open(path, 'r', encoding='utf-8', newline="") as f:
+            raw_text = f.read()
+        is_crlf = "\r\n" in raw_text
+        working_text = raw_text.replace("\r\n", "\n") if is_crlf else raw_text
+        applied = 0
+        for idx, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                return {"status": "error", "msg": f"edits[{idx}] 必须是对象"}
+            old_c = (edit.get("old_content", "") or "").replace("\r\n", "\n")
+            new_c = (edit.get("new_content", "") or "").replace("\r\n", "\n")
+            rep_all = bool(edit.get("replace_all", False))
+            if not old_c:
+                return {"status": "error", "msg": f"edits[{idx}].old_content 为空"}
+            cnt = working_text.count(old_c)
+            if cnt == 0:
+                hint = _closest_patch_hint(working_text, old_c)
+                return {"status": "error", "msg": f"edits[{idx}] 未找到匹配的旧文本块，全部修改已原子回滚。{hint}"}
+            if cnt > 1 and not rep_all:
+                return {"status": "error", "msg": f"edits[{idx}] 找到 {cnt} 处匹配（非唯一），全部修改已原子回滚。"}
+            working_text = working_text.replace(old_c, new_c)
+            applied += cnt
+        if is_crlf:
+            working_text = working_text.replace("\n", "\r\n")
+        with open(path, 'w', encoding='utf-8', newline="") as f:
+            f.write(working_text)
+        return {"status": "success", "msg": f"原子多块修改成功（共 {len(edits)} 组，替换 {applied} 处）"}
+    except Exception as e:
+        return {"status": "error", "msg": str(e)}
 
 _read_dirs = set()
 def _scan_files(base, depth=2):
@@ -1115,7 +1183,8 @@ class GenericAgentHandler(BaseHandler):
             raw_path = os.path.join(self.cwd, args.get("cwd", './'))
             cwd = os.path.normpath(os.path.abspath(raw_path))
             code_cwd = os.path.normpath(self.cwd)
-        maxlen = 10000 // args.get('_tool_num', 1)
+        # 不再因多工具并行按 _tool_num 腰斩关键输出，统一交由 budget_tool_result 落盘保护
+        maxlen = max(10000, 30000 // max(1, int(args.get('_tool_num', 1) or 1)))
         if code_type == 'python' and args.get("inline_eval"):
             ns = {'handler':self, 'parent':self.parent, 'history':json.dumps(self.parent.llmclient.backend.history)}
             old_cwd = os.getcwd()
@@ -1333,10 +1402,9 @@ class GenericAgentHandler(BaseHandler):
         yield f"[Action] Patching file: {path}\n"
         old_content = args.get("old_content", "")
         new_content = args.get("new_content", "")
-        # A patch is only safe if `old_content` came from the current file. If the
-        # file was never read, or changed since, the replacement could hit a
-        # coincidentally-similar block and corrupt it.
-        verdict = self.read_registry.check_write(path)
+        replace_all = bool(args.get("replace_all", False))
+        # 局部 patch 允许大文件分页读后编辑，但仍严格校验读过且磁盘未漂移。
+        verdict = self.read_registry.check_patch(path)
         if not verdict.allowed:
             yield f"[Status] ✗ {verdict.reason}\n"
             return StepOutcome({"status": "error", "msg": verdict.reason}, next_prompt="\n")
@@ -1344,7 +1412,35 @@ class GenericAgentHandler(BaseHandler):
         except ValueError as e:
             yield f"[Status] ✗ 引用展开失败: {e}\n"
             return StepOutcome({"status": "error", "msg": str(e)}, next_prompt="\n")
-        result = file_patch(path, old_content, new_content)
+        result = file_patch(path, old_content, new_content, replace_all=replace_all)
+        if isinstance(result, dict) and result.get("status") == "success":
+            self.read_registry.record_write(path)
+        yield f"\n{str(result)}\n"
+        next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
+        return StepOutcome(result, next_prompt=next_prompt)
+
+    def do_file_multi_patch(self, args, response):
+        path = self._get_abs_path(args.get("path", ""))
+        edits = args.get("edits") or []
+        yield f"[Action] Multi-patching file: {path} ({len(edits)} edits)\n"
+        verdict = self.read_registry.check_patch(path)
+        if not verdict.allowed:
+            yield f"[Status] ✗ {verdict.reason}\n"
+            return StepOutcome({"status": "error", "msg": verdict.reason}, next_prompt="\n")
+        expanded_edits = []
+        try:
+            for item in edits:
+                if not isinstance(item, dict):
+                    expanded_edits.append(item)
+                    continue
+                nc = expand_file_refs(item.get("new_content", ""), base_dir=self.cwd, workspace_root=self.workspace_root)
+                expanded_edits.append({**item, "new_content": nc})
+        except ValueError as e:
+            yield f"[Status] ✗ 引用展开失败: {e}\n"
+            return StepOutcome({"status": "error", "msg": str(e)}, next_prompt="\n")
+        result = file_multi_patch(path, expanded_edits)
+        if isinstance(result, dict) and result.get("status") == "success":
+            self.read_registry.record_write(path)
         yield f"\n{str(result)}\n"
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
         return StepOutcome(result, next_prompt=next_prompt)
@@ -1384,6 +1480,7 @@ class GenericAgentHandler(BaseHandler):
                 with open(path, 'w', encoding="utf-8", newline="") as f: f.write(new_content + old)
             else:
                 with open(path, 'a' if mode == "append" else 'w', encoding="utf-8", newline="") as f: f.write(new_content)
+            self.read_registry.record_write(path, complete=True if mode == "overwrite" else None)
             yield f"[Status] ✓ {mode.capitalize()} 成功 ({len(new_content)} bytes)\n"
             next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
             return StepOutcome({"status": "success", 'writed_bytes': len(new_content)}, next_prompt=next_prompt)

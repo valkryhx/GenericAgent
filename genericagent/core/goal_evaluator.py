@@ -62,6 +62,26 @@ def build_goal_handler_spec(condition: str, *, timeout: float = DEFAULT_GOAL_TIM
     }
 
 
+def _summarize_tool_result(content, limit: int = 600) -> str:
+    """保留工具结果的关键结构化证据（首尾双向窗口），防止评估器对测试失败/报错失明。"""
+    if isinstance(content, list):
+        raw = "\n".join(
+            str(sub.get("text") or "")
+            for sub in content
+            if isinstance(sub, dict) and sub.get("type") == "text"
+        )
+    else:
+        raw = str(content or "")
+    raw = raw.strip()
+    if not raw:
+        return "[tool_result]"
+    if len(raw) <= limit:
+        return f"[tool_result: {raw}]"
+    head = int(limit * 0.4)
+    tail = max(80, limit - head - 24)
+    return f"[tool_result: {raw[:head]} ...({len(raw)} chars)... {raw[-tail:]}]"
+
+
 def _message_to_text(message) -> str:
     if not isinstance(message, dict):
         return str(message)
@@ -78,7 +98,7 @@ def _message_to_text(message) -> str:
                 elif block.get("type") == "tool_use":
                     parts.append("[tool_use %s]" % block.get("name"))
                 elif block.get("type") == "tool_result":
-                    parts.append("[tool_result]")
+                    parts.append(_summarize_tool_result(block.get("content")))
             else:
                 parts.append(str(block))
         body = " ".join(p for p in parts if p)

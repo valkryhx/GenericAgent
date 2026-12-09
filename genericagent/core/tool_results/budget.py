@@ -74,13 +74,24 @@ def _relative_target(handler, tool_key: str, structured: bool) -> Path:
 
 
 def _preview_text(text: str, limit: int) -> str:
+    """首尾双向窗口预览：既看开头上下文，又保留末尾 Traceback / pytest 失败摘要。"""
     if len(text) <= limit:
         return text
-    cut = text[:limit]
-    newline = cut.rfind("\n")
-    if newline >= limit // 2:
-        cut = cut[:newline]
-    return cut.rstrip() + "\n..."
+    if limit < 120:
+        cut = text[:limit]
+        return cut.rstrip() + "\n..."
+    head_budget = int(limit * 0.4)
+    tail_budget = max(60, limit - head_budget - 40)
+    head = text[:head_budget]
+    nl_head = head.rfind("\n")
+    if nl_head >= head_budget // 2:
+        head = head[:nl_head]
+    tail = text[-tail_budget:]
+    nl_tail = tail.find("\n")
+    if 0 <= nl_tail <= tail_budget // 3:
+        tail = tail[nl_tail + 1:]
+    omitted = max(0, len(text) - len(head) - len(tail))
+    return f"{head.rstrip()}\n\n... [{omitted} chars omitted] ...\n\n{tail.lstrip()}"
 
 
 def _structured_preview(text: str, limit: int, ref: str) -> str:

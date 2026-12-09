@@ -95,9 +95,32 @@ class ReadBeforeWriteRegistry:
                 complete=complete,
             )
 
+    def record_write(self, path: str, *, complete: bool | None = None) -> None:
+        """写盘成功后立即原子刷新指纹，消除连续修改同一文件触发假外部冲突的死循环。"""
+        fingerprint = self._fingerprint(path)
+        if fingerprint is None:
+            return
+        mtime_ns, size, digest = fingerprint
+        key = self._key(path)
+        with self._lock:
+            prev = self._records.get(key)
+            eff_complete = (True if prev is None else prev.complete) if complete is None else bool(complete)
+            self._records[key] = ReadRecord(
+                realpath=os.path.realpath(str(path)),
+                mtime_ns=mtime_ns,
+                size=size,
+                sha256=digest,
+                complete=eff_complete,
+            )
+
     def forget(self, path: str) -> None:
         with self._lock:
             self._records.pop(self._key(path), None)
+
+    def check_patch(self, path: str) -> WriteVerdict:
+        """局部精确替换（file_patch/file_multi_patch）门禁：要求已读过且磁盘未漂移，
+        但不强制要求 3000 行大文件必须单次读完至 EOF。"""
+        return self._check_internal(path, require_complete=False)
 
     def check_write(self, path: str, *, mode: str = "overwrite") -> WriteVerdict:
         """Decide whether ``path`` may be written now."""
@@ -105,6 +128,9 @@ class ReadBeforeWriteRegistry:
         if str(mode or "").strip().lower() in {"append", "prepend"}:
             # Adding to a file does not depend on knowing its current contents.
             return _ALLOW
+        return self._check_internal(path, require_complete=True)
+
+    def _check_internal(self, path: str, *, require_complete: bool) -> WriteVerdict:
         if not os.path.exists(path):
             # Creating a new file cannot clobber anything.
             return _ALLOW
@@ -117,7 +143,7 @@ class ReadBeforeWriteRegistry:
                 f"{os.path.basename(str(path))} has not been read in this session. "
                 f"Call file_read on it first so the write is based on its current content.",
             )
-        if not record.complete:
+        if require_complete and not record.complete:
             return WriteVerdict(
                 False,
                 f"Only part of {os.path.basename(str(path))} was read. Read the whole file "
