@@ -36,7 +36,7 @@ def _snapshot_max_entries() -> int:
     return value if value > 0 else DEFAULT_SNAPSHOT_MAX_ENTRIES
 
 DEFAULT_CHILD_MAX_TURNS = 80
-MAX_CHILD_MAX_TURNS = 160
+MAX_CHILD_MAX_TURNS = 80
 # Per-turn output budget for real workflow/child agents. Overrides the
 # profile's llm.yaml max_tokens so long tool-heavy children are not truncated
 # with "max_output_tokens". Pass max_tokens=None explicitly to fall back.
@@ -1009,7 +1009,8 @@ class NativeGPTChildAgentRunner:
         workspace_root = self._child_cwd(job)
         max_entries = _snapshot_max_entries()
         before_meta: dict = {}
-        non_mutating_job = str(self.last_job_permission_profile or "").strip().lower() in {"read_only", "verify"}
+        perm_profile = str(getattr(getattr(handler, "workflow_permission_policy", None), "profile", "") or "").strip().lower()
+        non_mutating_job = perm_profile in {"read_only", "verify"} and os.environ.get("GA_WORKFLOW_SNAPSHOT_MAX_ENTRIES", "").strip() == ""
         workspace_before = {} if non_mutating_job else snapshot_workspace(workspace_root, max_entries=max_entries, meta=before_meta)
         try:
             chunks = []
