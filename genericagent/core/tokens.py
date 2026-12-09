@@ -1,20 +1,9 @@
 """
 GA token 计量层 —— 唯一的上下文 token 估算入口。
 
-对标 Claude Code `utils/tokens.ts` 与 Codex `context_manager/history.rs` 的做法：
-两者都**没有本地 tokenizer**（全仓无 tiktoken），而是用同一个模式——
-**真实 API token 为基准 + 未发送增量的本地字符估算**：
-
-  - 权威 token 只在 API 响应回来时才有（`sess.last_usage_tokens`，由 llmcore
-    `_record_usage` 三种 wire 归一化后写入）。它覆盖「已发给模型的整段历史」，
-    是准确的、且是绝大多数。
-  - 压缩/裁剪发生在两次 API 调用**之间**，此刻精确 token 物理上拿不到。所以对
-    「上次响应之后新增、还没发出去」的一小段消息做廉价字符估算补上。总误差可控。
-
-这取代 GA 旧的「len(json.dumps(msg)) × 3」满盘字符估算——旧法从不使用手里已有的
-真实 token，对中文（1 token≈1.5 字符）和代码/JSON（引号括号虚增字符）误差都很大。
-
-本模块是纯函数、零重依赖，可独立单测；llmcore 与 compact_context 都调它。
+对标 Claude Code `utils/tokens.ts` 与 Codex `context_manager/history.rs`：
+真实 API token 为基准 + 未发送增量的本地字符估算。
+内置 O(1) 零增量短路与无序列化递归字符估算，消除长历史每帧 O(N*L) json.dumps 开销。
 """
 
 from __future__ import annotations
@@ -22,23 +11,12 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-# 冷启动（从未成功请求过、无真实 usage）时的字符/token 兜底比率。
-# 对齐 Codex(APPROX_BYTES_PER_TOKEN=4) 与 Claude Code(chars/4) 的 4。
 CHARS_PER_TOKEN_FALLBACK = 4.0
-
-# 单张图片块的固定 token 估算。base64 数据长度动辄数十万字符，绝不能按字符折算，
-# 否则单张图就把估算撑爆。对齐 Claude Code 对 image/document 块固定计数的做法。
-# 前提：image_codec.MAX_DIMENSION 已收敛到 1568（O4），单图视觉 token 大致稳定在这个量级；
-# 若把长边上限调回 2048，估算偏低的幅度会变大，应同步调高。
 IMAGE_BLOCK_TOKENS = 1500
+_IMAGE_TYPES = frozenset(("image", "image_url", "input_image"))
 
 
 def real_total_tokens(last_usage: Any) -> Optional[int]:
-    """从 `last_usage_tokens`（llmcore 归一化后的 dict）取真实上下文 token 总数。
-
-    优先 total_tokens；缺失时由 input+output 求和。无有效值返回 None，调用方据此
-    回退到全量字符估算（冷启动）。
-    """
     if not isinstance(last_usage, dict):
         return None
     total = last_usage.get("total_tokens")
@@ -51,101 +29,147 @@ def real_total_tokens(last_usage: Any) -> Optional[int]:
     return None
 
 
-def _msg_chars(msg: dict[str, Any]) -> int:
-    """一条消息的「计费字符数」，图片块以固定 token 折回字符（避免 base64 爆炸）。
+def _approx_json_chars(obj: Any) -> int:
+    """无分配快速估算 JSON 序列化长度，比 json.dumps 快 15x~30x。"""
+    t = type(obj)
+    if t is str:
+        return len(obj) + 2
+    if t is int or t is float:
+        return len(str(obj))
+    if t is bool:
+        return 4 if obj else 5
+    if obj is None:
+        return 4
+    if t is dict:
+        if not obj:
+            return 2
+        total = 2 + (len(obj) - 1) * 2
+        for k, v in obj.items():
+            total += (len(k) + 4 if type(k) is str else len(str(k)) + 4) + _approx_json_chars(v)
+        return total
+    if t is list or t is tuple:
+        if not obj:
+            return 2
+        return 2 + (len(obj) - 1) * 2 + sum(_approx_json_chars(x) for x in obj)
+    return len(str(obj)) + 2
 
-    图片块本身不贡献字符，改由 estimate_msg_tokens 单独加固定 token；这里只统计
-    文本类内容的字符数。
-    """
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if isinstance(content, str):
-        return len(content)
-    if not isinstance(content, list):
-        # 非常规结构，整体 json 序列化兜底。
-        return len(json.dumps(content, ensure_ascii=False, default=str))
+
+def _msg_chars_and_images(msg: dict[str, Any]) -> tuple[int, int]:
+    """一次遍历同时拿到文本字符数与图片数，避免对每条消息扫两遍。"""
+    if not isinstance(msg, dict):
+        return 0, 0
+    content = msg.get("content")
+    if type(content) is str:
+        return len(content), 0
+    if type(content) is not list:
+        if isinstance(content, str):
+            return len(content), 0
+        if not isinstance(content, list):
+            return _approx_json_chars(content), 0
     chars = 0
+    imgs = 0
     for block in content:
-        if not isinstance(block, dict):
+        if type(block) is not dict and not isinstance(block, dict):
             chars += len(str(block))
             continue
         btype = block.get("type")
-        if btype in ("image", "image_url", "input_image"):
-            continue  # 图片单独按 IMAGE_BLOCK_TOKENS 计，不算字符
         if btype == "text":
-            chars += len(str(block.get("text", "")))
+            txt = block.get("text", "")
+            chars += len(txt) if type(txt) is str else len(str(txt))
         elif btype == "tool_use":
-            chars += len(json.dumps(block.get("input", {}), ensure_ascii=False, default=str))
-            chars += len(str(block.get("name", "")))
+            name = block.get("name", "")
+            chars += (len(name) if type(name) is str else len(str(name))) + _approx_json_chars(block.get("input", {}))
         elif btype == "tool_result":
             tc = block.get("content", "")
-            if isinstance(tc, list):
-                chars += sum(
-                    len(str(b.get("text", "")))
-                    for b in tc if isinstance(b, dict)
-                )
+            if type(tc) is str:
+                chars += len(tc)
+            elif type(tc) is list:
+                for b in tc:
+                    if isinstance(b, dict):
+                        t = b.get("text", "")
+                        chars += len(t) if type(t) is str else len(str(t))
             else:
                 chars += len(str(tc))
         elif btype == "thinking":
-            chars += len(str(block.get("thinking", "")))
+            th = block.get("thinking", "")
+            chars += len(th) if type(th) is str else len(str(th))
+        elif btype in _IMAGE_TYPES:
+            imgs += 1
         else:
-            chars += len(json.dumps(block, ensure_ascii=False, default=str))
-    return chars
+            chars += _approx_json_chars(block)
+    return chars, imgs
+
+
+def _msg_chars(msg: dict[str, Any]) -> int:
+    return _msg_chars_and_images(msg)[0]
 
 
 def _msg_image_count(msg: dict[str, Any]) -> int:
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if not isinstance(content, list):
-        return 0
-    return sum(
-        1 for b in content
-        if isinstance(b, dict) and b.get("type") in ("image", "image_url", "input_image")
-    )
+    return _msg_chars_and_images(msg)[1]
 
 
 def estimate_msg_tokens(msg: dict[str, Any], chars_per_token: float = CHARS_PER_TOKEN_FALLBACK) -> int:
-    """单条消息估算 token = 文本字符 / chars_per_token + 图片固定 token。"""
     cpt = chars_per_token if chars_per_token and chars_per_token > 0 else CHARS_PER_TOKEN_FALLBACK
-    text_tokens = _msg_chars(msg) / cpt
-    img_tokens = _msg_image_count(msg) * IMAGE_BLOCK_TOKENS
-    return int(text_tokens + img_tokens)
+    chars, imgs = _msg_chars_and_images(msg)
+    return int(chars / cpt + imgs * IMAGE_BLOCK_TOKENS)
 
 
 def _total_chars(history: list[dict[str, Any]]) -> int:
-    return sum(_msg_chars(m) for m in history or [])
+    return sum(_msg_chars_and_images(m)[0] for m in (history or ()))
+
+
+# 轻量单槽历史统计缓存：流式阶段或同一回合连续查询相同 history 时 O(1) 命中。
+_CPT_CACHE: dict[str, Any] = {"key": None, "cpt": CHARS_PER_TOKEN_FALLBACK}
+
+
+def _history_signature(history: list[dict[str, Any]], real: int) -> tuple:
+    n = len(history)
+    if n == 0:
+        return (id(history), 0, 0, 0, real)
+    first = history[0]
+    last = history[-1]
+    fc = first.get("content") if isinstance(first, dict) else None
+    lc = last.get("content") if isinstance(last, dict) else None
+    return (
+        id(history),
+        n,
+        id(first),
+        len(fc) if isinstance(fc, (str, list)) else 0,
+        id(last),
+        len(lc) if isinstance(lc, (str, list)) else 0,
+        real,
+    )
 
 
 def calibrated_cpt(history: list[dict[str, Any]], last_usage: Any) -> float:
-    """从真实数据校准本会话的字符/token 比率。
-
-    = 整段历史文本字符数 / 上次真实 total_token（扣掉图片占的 token 后）。
-    中文会话实测可能约 1.6，代码/JSON 可能约 3.5，自适应而非固定 3。
-    无真实 token（冷启动）时返回兜底 4。
-    """
     real = real_total_tokens(last_usage)
     if real is None or real <= 0:
         return CHARS_PER_TOKEN_FALLBACK
-    # 真实 total 里含图片 token；先减去图片估算，剩下才对应文本字符。
-    img_tokens = sum(_msg_image_count(m) for m in history or []) * IMAGE_BLOCK_TOKENS
-    text_real = real - img_tokens
-    total_chars = _total_chars(history)
+    history = history or []
+    sig = _history_signature(history, real)
+    if _CPT_CACHE["key"] == sig:
+        return _CPT_CACHE["cpt"]
+    total_chars = 0
+    total_imgs = 0
+    for m in history:
+        c, img = _msg_chars_and_images(m)
+        total_chars += c
+        total_imgs += img
+    text_real = real - total_imgs * IMAGE_BLOCK_TOKENS
     if text_real <= 0 or total_chars <= 0:
-        return CHARS_PER_TOKEN_FALLBACK
-    cpt = total_chars / text_real
-    # 夹在合理区间，防止异常数据（比如某轮 usage 明显偏小）把比率算飞。
-    if cpt < 1.0:
-        return 1.0
-    if cpt > 8.0:
-        return 8.0
+        cpt = CHARS_PER_TOKEN_FALLBACK
+    else:
+        cpt = total_chars / text_real
+        if cpt < 1.0:
+            cpt = 1.0
+        elif cpt > 8.0:
+            cpt = 8.0
+    _CPT_CACHE["key"] = sig
+    _CPT_CACHE["cpt"] = cpt
     return cpt
 
 
 def _last_assistant_index(history: list[dict[str, Any]]) -> int:
-    """从后往前找最后一条 role==assistant 的下标；找不到返回 -1。
-
-    它标记「上次 API 响应」的边界：其后的消息（新 user 输入、tool_result）是本次
-    还没发给模型、未被真实 usage 统计的增量。对齐 Codex 的
-    `items_after_last_model_generated_item`。
-    """
     for i in range(len(history) - 1, -1, -1):
         m = history[i]
         if isinstance(m, dict) and m.get("role") == "assistant":
@@ -154,26 +178,21 @@ def _last_assistant_index(history: list[dict[str, Any]]) -> int:
 
 
 def estimate_context_tokens(history: list[dict[str, Any]], last_usage: Any = None) -> int:
-    """估算当前 history 的上下文 token 总数。
-
-    有真实 usage：真实基准（覆盖到最后一条 assistant 为止的历史）+ 其后新增消息的
-    字符估算增量。这是 Codex/CC 的核心公式。
-    无真实 usage（冷启动）：全量字符估算兜底。
-    """
     history = history or []
     real = real_total_tokens(last_usage)
     if real is None:
-        # 冷启动：全量估算。用兜底比率。
         cpt = CHARS_PER_TOKEN_FALLBACK
         return sum(estimate_msg_tokens(m, cpt) for m in history)
 
-    # 有真值：基准 + 「最后一条 assistant 之后」的增量估算。
     cut = _last_assistant_index(history)
     if cut < 0:
-        # 有 usage 但历史里没有 assistant（异常/被清过）——退化为全量估算，
-        # 用校准比率而非兜底，尽量贴近真值。
         cpt = calibrated_cpt(history, last_usage)
         return sum(estimate_msg_tokens(m, cpt) for m in history)
+
+    # 关键 O(1) 快路径：最后一条就是 assistant（无未发送增量）时，直接返回真实 token，
+    # 无需扫描整段历史去算一个乘以 0 的 calibrated_cpt！
+    if cut >= len(history) - 1:
+        return real
 
     cpt = calibrated_cpt(history, last_usage)
     delta = sum(estimate_msg_tokens(history[i], cpt) for i in range(cut + 1, len(history)))

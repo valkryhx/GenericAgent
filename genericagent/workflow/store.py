@@ -186,28 +186,35 @@ class WorkflowStore:
         )
         artifact_dir.mkdir(parents=True, exist_ok=True)
         run.artifact_dir = str(artifact_dir)
-        self._write_json(artifact_dir / "run.json", sanitize(run.to_dict()))
-        self._write_json(artifact_dir / "state.json", sanitize(run.to_dict()))
+        sanitized = sanitize(run.to_dict())
+        self._write_json(artifact_dir / "run.json", sanitized)
+        self._write_json(artifact_dir / "state.json", sanitized)
         self._write_text(artifact_dir / "script.js", run.script or "")
         (artifact_dir / "journal.jsonl").touch(exist_ok=True)
         final_result = artifact_dir / "final-result.json"
         if not final_result.exists():
             self._write_json(final_result, {})
+        self._written_scripts = getattr(self, "_written_scripts", {})
+        self._written_scripts[run.run_id] = run.script or ""
         return run
 
     def save_run(self, run: WorkflowRun) -> WorkflowRun:
         artifact_dir = self._run_dir(run)
-        artifact_dir.mkdir(parents=True, exist_ok=True)
         run.artifact_dir = str(artifact_dir)
         # The kill guard is a read-modify-write, so it only works while it is the only one running.
-        # Without this lock the scheduler's ~20ms `save_run` could read `state.json` before an
-        # external kill landed and write `running` back over it, and the workflow ran to its
-        # deadline after the user pressed stop. Same defect class as the subagent registry (M5).
         with cross_process_lock(self._run_lock_path(artifact_dir)):
             self._preserve_external_kill(run, artifact_dir)
-            self._write_json(artifact_dir / "run.json", sanitize(run.to_dict()))
-            self._write_json(artifact_dir / "state.json", sanitize(run.to_dict()))
-            self._write_text(artifact_dir / "script.js", run.script or "")
+            sanitized = sanitize(run.to_dict())
+            self._write_json(artifact_dir / "run.json", sanitized)
+            self._write_json(artifact_dir / "state.json", sanitized)
+            script_text = run.script or ""
+            written_scripts = getattr(self, "_written_scripts", None)
+            if written_scripts is None:
+                written_scripts = self._written_scripts = {}
+            script_path = artifact_dir / "script.js"
+            if written_scripts.get(run.run_id) != script_text or not script_path.exists():
+                self._write_text(script_path, script_text)
+                written_scripts[run.run_id] = script_text
         return run
 
     def load_run(self, run_id: str) -> WorkflowRun:
@@ -226,13 +233,31 @@ class WorkflowStore:
     def append_event(self, run: WorkflowRun | str, event: WorkflowEvent) -> WorkflowEvent:
         artifact_dir = self._run_dir(run) if isinstance(run, WorkflowRun) else self._find_run_dir(run)
         journal_path = artifact_dir / "journal.jsonl"
-        artifact_dir.mkdir(parents=True, exist_ok=True)
+        cache = getattr(self, "_journal_seq_cache", None)
+        if cache is None:
+            cache = self._journal_seq_cache = {}
+        jkey = str(journal_path)
         with cross_process_lock(artifact_dir / ".journal.lock"):
-            current_max = _tail_sequence(journal_path)
+            try:
+                cur_size = journal_path.stat().st_size
+            except FileNotFoundError:
+                cur_size = 0
+            cached = cache.get(jkey)
+            if cached is not None and cached[0] == cur_size:
+                current_max = cached[1]
+            else:
+                current_max = _tail_sequence(journal_path)
             if event.sequence <= current_max:
                 event.sequence = current_max + 1
-            with journal_path.open("a", encoding="utf-8", errors="replace") as fh:
-                fh.write(json.dumps(sanitize(event.to_dict()), ensure_ascii=False, separators=(",", ":")) + "\n")
+            line = (json.dumps(sanitize(event.to_dict()), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
+            try:
+                fh = journal_path.open("ab")
+            except FileNotFoundError:
+                artifact_dir.mkdir(parents=True, exist_ok=True)
+                fh = journal_path.open("ab")
+            with fh:
+                fh.write(line)
+            cache[jkey] = (cur_size + len(line), event.sequence)
         return event
 
     def append_permission_event(self, run: WorkflowRun, raw_event: dict) -> WorkflowEvent:

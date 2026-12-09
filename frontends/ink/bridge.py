@@ -160,12 +160,13 @@ def _read_json_object(path: str) -> dict[str, Any] | None:
     return sanitize(payload)
 
 
-def make_stdout_emitter(stdout: TextIO) -> EmitFn:
+def make_stdout_emitter(stdout: TextIO, *, pre_sanitized: bool = False) -> EmitFn:
     lock = threading.Lock()
 
     def emit(event: Event) -> None:
+        payload = event if pre_sanitized else sanitize(event)
         with lock:
-            stdout.write(encode_event(sanitize(event)))
+            stdout.write(encode_event(payload))
             stdout.flush()
 
     return emit
@@ -174,14 +175,6 @@ def make_stdout_emitter(stdout: TextIO) -> EmitFn:
 def default_agent_factory() -> Any:
     with backend_output_redirect():
         from genericagent.core.app import GenericAgent
-
-    # Slice D3：启动时清理过期/超量的 GA 自产剪贴板图（不碰用户原图）
-    try:
-        from genericagent.media.image_gc import maybe_gc_ga_images_on_startup
-
-        maybe_gc_ga_images_on_startup(quiet=True)
-    except Exception:
-        pass
 
     agent = GenericAgent()
     agent.inc_out = True
@@ -259,7 +252,7 @@ class GenericAgentBridge:
         # Runtime artifacts live under the project data bucket; an explicit
         # workspace override remains available for tests/embedding.
         self._workspace_root_override = workspace_root
-        raw_emit = emit or make_stdout_emitter(sys.stdout)
+        raw_emit = emit or make_stdout_emitter(sys.stdout, pre_sanitized=True)
         self.emit = lambda event: raw_emit(sanitize(event))
         with backend_output_redirect():
             self.agent = self.agent_factory()
@@ -2348,8 +2341,18 @@ class GenericAgentBridge:
             paths = sorted(glob.glob(os.path.join(artifact_dir, _LIVE_TELEMETRY_RELATIVE)))
         except Exception:
             return jobs
+        cache = getattr(self, "_live_telemetry_cache", None)
+        if cache is None:
+            cache = self._live_telemetry_cache = {}
         for path in paths:
-            payload = _read_json_object(path)
+            sig = _file_signature(path)
+            cached = cache.get(path) if sig is not None else None
+            if cached is not None and cached[0] == sig:
+                payload = cached[1]
+            else:
+                payload = _read_json_object(path)
+                if sig is not None:
+                    cache[path] = (sig, payload)
             if not isinstance(payload, dict):
                 continue
             job_id = payload.get("jobId") or os.path.basename(os.path.dirname(path))

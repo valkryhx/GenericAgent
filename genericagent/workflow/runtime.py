@@ -1756,24 +1756,39 @@ class WorkflowRuntime:
         if time.monotonic() >= deadline:
             raise RuntimeError("workflow runtime deadline exceeded")
 
-    def _raise_if_externally_stopped(self, run: WorkflowRun, scheduler: AgentScheduler, process: subprocess.Popen) -> None:
-        """Observe an external stop of a running workflow.
+    def _state_file_sig(self, run_id: str) -> tuple | None:
+        try:
+            run_dir = self.store._find_run_dir(run_id)
+            state_path = run_dir / "state.json"
+            st = os.stat(state_path)
+            return (str(state_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
-        CC evidence (m0869 @43713 ``jo``): the workflow abort signal is what
-        stops a run. Once it is set, every in-flight ``agent()`` call is
-        abandoned -- its Promise never settles -- so the script cannot walk
-        further down a cancelled path. The host mirrors that here: the run
-        keeps the caller's intent (``killed`` or ``cancelled``), unfinished
-        jobs are cancelled, and the worker process is torn down.
-        """
-        current = self._safe_load_current_run(run)
-        stop_status = current.status if current.status in {"killed", "cancelled"} else None
-        stop_error = current.error
+    def _raise_if_externally_stopped(self, run: WorkflowRun, scheduler: AgentScheduler, process: subprocess.Popen) -> None:
+        """Observe an external stop of a running workflow without 50Hz full-file JSON polling."""
+        sig_cache = getattr(self, "_stop_poll_sig_cache", None)
+        if sig_cache is None:
+            sig_cache = self._stop_poll_sig_cache = {}
+        cur_sig = self._state_file_sig(run.run_id)
+        if cur_sig is not None and sig_cache.get(run.run_id) == cur_sig:
+            stop_status = None
+            stop_error = None
+        else:
+            current = self._safe_load_current_run(run)
+            stop_status = current.status if current.status in {"killed", "cancelled"} else None
+            stop_error = current.error
+            if stop_status is None and cur_sig is not None:
+                sig_cache[run.run_id] = cur_sig
         if stop_status is None and self.parent_run_id:
-            parent = self._safe_load_run_by_id(self.parent_run_id)
-            if parent is not None and parent.status in {"killed", "cancelled"}:
-                stop_status = parent.status
-                stop_error = parent.error
+            parent_sig = self._state_file_sig(self.parent_run_id)
+            if parent_sig is None or sig_cache.get(self.parent_run_id) != parent_sig:
+                parent = self._safe_load_run_by_id(self.parent_run_id)
+                if parent is not None and parent.status in {"killed", "cancelled"}:
+                    stop_status = parent.status
+                    stop_error = parent.error
+                elif parent_sig is not None:
+                    sig_cache[self.parent_run_id] = parent_sig
         if stop_status is None:
             return
         run.status = stop_status

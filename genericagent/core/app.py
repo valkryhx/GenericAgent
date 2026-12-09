@@ -480,7 +480,7 @@ def load_tool_schema(suffix='', include_mcp_tools=True):
     schema_path = os.path.join(script_dir, f'assets/tools_schema{suffix}.json')
     if not os.path.isfile(schema_path):
         schema_path = str(paths.BUNDLED_ASSETS_DIR / f'tools_schema{suffix}.json')
-    if os.environ.get('GA_SCHEMA_CACHE') == 'on':
+    if os.environ.get('GA_SCHEMA_CACHE', 'on').lower() != 'off':
         from genericagent.core.schema_cache import load_static_tool_schema
         TOOLS_SCHEMA = load_static_tool_schema(schema_path, os.name)
     else:
@@ -3066,11 +3066,28 @@ def run_task_worker_loop(agent, task_dir, input_text=None, reply_wait_iterations
             dq = agent.put_task(raw, source='task')
             _dbg('queue created')
 
+            _snap_state = {'last_text': '', 'last_flush': 0.0}
+
             def _write_snapshot(item):
                 _dbg('queue item keys=%s' % sorted(item.keys()))
-                if 'next' in item and random.random() < 0.95:
-                    with open(output_path, 'w', encoding='utf-8') as f: f.write(item.get('next', ''))
-                    _subagent_event(task_dir, {'type': 'output_snapshot', 'task_name': task_name, 'round': int(nround) if isinstance(nround, int) else 0, 'output_path': output_path})
+                if 'next' not in item:
+                    return
+                cur_text = item.get('next', '') or ''
+                now_mono = time.monotonic()
+                delta_len = len(cur_text) - len(_snap_state['last_text'])
+                # 消除每 16 字 O(N^2) 覆写 output.txt 风暴：250ms 或 4KB 增量才刷盘，且前缀一致时纯追加。
+                if _snap_state['last_flush'] > 0.0 and (now_mono - _snap_state['last_flush']) < 0.25 and delta_len < 4096:
+                    return
+                prev = _snap_state['last_text']
+                if prev and cur_text.startswith(prev):
+                    with open(output_path, 'a', encoding='utf-8') as f:
+                        f.write(cur_text[len(prev):])
+                else:
+                    with open(output_path, 'w', encoding='utf-8') as f:
+                        f.write(cur_text)
+                _snap_state['last_text'] = cur_text
+                _snap_state['last_flush'] = now_mono
+                _subagent_event(task_dir, {'type': 'output_snapshot', 'task_name': task_name, 'round': int(nround) if isinstance(nround, int) else 0, 'output_path': output_path})
 
             item, recovered = await_turn_done(
                 dq,

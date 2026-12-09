@@ -36,7 +36,7 @@ def _snapshot_max_entries() -> int:
     return value if value > 0 else DEFAULT_SNAPSHOT_MAX_ENTRIES
 
 DEFAULT_CHILD_MAX_TURNS = 80
-MAX_CHILD_MAX_TURNS = 80
+MAX_CHILD_MAX_TURNS = 160
 # Per-turn output budget for real workflow/child agents. Overrides the
 # profile's llm.yaml max_tokens so long tool-heavy children are not truncated
 # with "max_output_tokens". Pass max_tokens=None explicitly to fall back.
@@ -1009,7 +1009,8 @@ class NativeGPTChildAgentRunner:
         workspace_root = self._child_cwd(job)
         max_entries = _snapshot_max_entries()
         before_meta: dict = {}
-        workspace_before = snapshot_workspace(workspace_root, max_entries=max_entries, meta=before_meta)
+        non_mutating_job = str(self.last_job_permission_profile or "").strip().lower() in {"read_only", "verify"}
+        workspace_before = {} if non_mutating_job else snapshot_workspace(workspace_root, max_entries=max_entries, meta=before_meta)
         try:
             chunks = []
             loop_result = None
@@ -1055,10 +1056,13 @@ class NativeGPTChildAgentRunner:
         usage = copy.deepcopy(getattr(client, "last_usage_tokens", None) or getattr(getattr(client, "backend", None), "last_usage_tokens", None) or {})
         tool_summary = self._build_tool_summary(transcript_events)
         after_meta: dict = {}
-        written = diff_workspace(
-            workspace_before,
-            snapshot_workspace(workspace_root, max_entries=max_entries, meta=after_meta),
-        )
+        if non_mutating_job:
+            written = []
+        else:
+            written = diff_workspace(
+                workspace_before,
+                snapshot_workspace(workspace_root, max_entries=max_entries, meta=after_meta),
+            )
         if written and self._job_isolation(job) == "worktree":
             self._collect_isolated_artifacts(job, workspace_root, written)
         if written:

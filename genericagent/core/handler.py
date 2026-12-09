@@ -67,6 +67,25 @@ def _resolve_subagent_isolation(requested_isolation, permission_profile, parent_
     return "worktree", None
 
 
+_CODE_RUN_HEADER_CACHE = None
+
+
+def _load_code_run_header():
+    global _CODE_RUN_HEADER_CACHE
+    cr_header = os.path.join(paths.RESOURCES_DIR, 'code_run_header.py')
+    try:
+        st = os.stat(cr_header)
+        key = (cr_header, st.st_mtime_ns, st.st_size)
+        if _CODE_RUN_HEADER_CACHE and _CODE_RUN_HEADER_CACHE[0] == key:
+            return _CODE_RUN_HEADER_CACHE[1]
+        with open(cr_header, encoding='utf-8') as header:
+            text = header.read()
+        _CODE_RUN_HEADER_CACHE = (key, text)
+        return text
+    except OSError:
+        return ""
+
+
 def _stop_requested(stop_signal):
     if stop_signal is None:
         return False
@@ -93,10 +112,9 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
         # It runs from the system temp dir; ``GA_CODE_RUN_CWD`` (set below) keeps
         # the workspace importable so imports of local modules still resolve.
         tmp_file = tempfile.NamedTemporaryFile(suffix=".ai.py", delete=False, mode='w', encoding='utf-8')
-        cr_header = os.path.join(paths.RESOURCES_DIR, 'code_run_header.py')
-        if os.path.exists(cr_header):
-            with open(cr_header, encoding='utf-8') as header:
-                tmp_file.write(header.read())
+        header_text = _load_code_run_header()
+        if header_text:
+            tmp_file.write(header_text)
         tmp_file.write(code)
         tmp_path = tmp_file.name
         tmp_file.close()
@@ -160,6 +178,7 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
         t = threading.Thread(target=stream_reader, args=(process, full_stdout), daemon=True)
         t.start()
 
+        poll_step = 0.005
         while process.poll() is None:
             istimeout = time.time() - start_t > timeout
             if istimeout or _stop_requested(stop_signal):
@@ -168,7 +187,11 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
                 if istimeout: full_stdout.append("\n[Timeout Error] 超时强制终止")
                 else: full_stdout.append("\n[Stopped] 用户强制终止")
                 break
-            time.sleep(0.1)
+            try:
+                process.wait(timeout=poll_step)
+                break
+            except subprocess.TimeoutExpired:
+                poll_step = min(0.05, poll_step * 2)
 
         t.join(timeout=1)
         exit_code = process.poll()
@@ -251,7 +274,17 @@ def _answered_prompt(questions, answers):
         lines.append("All questions were answered.")
     return "\n".join(lines)
 
-from genericagent.web import simphtml
+simphtml = None
+
+
+def _get_simphtml():
+    global simphtml
+    if simphtml is None:
+        from genericagent.web import simphtml as _simphtml
+        simphtml = _simphtml
+    return simphtml
+
+
 driver = None
 def first_init_driver():
     global driver
@@ -290,8 +323,9 @@ def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000)
                 "active_tab": driver.default_session_id
             }
         }
-        if not tabs_only: 
-            importlib.reload(simphtml); result["content"] = simphtml.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only)
+        if not tabs_only:
+            mod = _get_simphtml()
+            importlib.reload(mod); result["content"] = mod.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only)
             if text_only: result['content'] = smart_format(result['content'], max_str_len=maxlen//3, omit_str='\n\n[omitted long content]\n\n')
         return result
     except Exception as e:
@@ -323,7 +357,7 @@ def web_execute_js(script, switch_tab_id=None, no_monitor=False):
         if driver is None: first_init_driver()
         if len(driver.get_all_sessions()) == 0: return {"status": "error", "msg": "没有可用的浏览器标签页，查L3记忆分析原因。"}
         if switch_tab_id: driver.default_session_id = switch_tab_id
-        result = simphtml.execute_js_rich(script, driver, no_monitor=no_monitor)
+        result = _get_simphtml().execute_js_rich(script, driver, no_monitor=no_monitor)
         return result
     except Exception as e: return {"status": "error", "msg": format_error(e)}
 

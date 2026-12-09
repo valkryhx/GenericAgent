@@ -191,13 +191,28 @@ def is_transcript_path(path):
 
 
 def append_event(path, event):
+    append_events(path, (event,))
+
+
+def append_events(path, events):
+    """单次 open('a') 批量刷盘多条 JSONL 事件，将每回合 20+ 次开闭文件降为 1 次。"""
+    if not events:
+        return
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    event = dict(event)
-    event.setdefault("seq", next(_event_seq))
+    buf = []
+    for raw in events:
+        event = dict(raw)
+        event.setdefault("seq", next(_event_seq))
+        buf.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+    payload = "".join(buf)
     with _transcript_write_lock:
-        with p.open("a", encoding="utf-8", errors="replace") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+        try:
+            fh = p.open("a", encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fh = p.open("a", encoding="utf-8", errors="replace")
+        with fh:
+            fh.write(payload)
 
 
 def transcript_schema_version():
@@ -1069,10 +1084,20 @@ def _v2_read_events(path):
     return p, events, session_id, warnings, last_seq
 
 
+_SESSION_VERSION_CACHE: dict[tuple[str, int], int] = {}
+
+
 def _detect_session_version(path):
     p = Path(path)
-    if not p.exists():
+    try:
+        st = p.stat()
+    except FileNotFoundError:
         raise FileNotFoundError(str(path))
+    if st.st_size > 0:
+        ckey = (str(p), st.st_ino)
+        cached = _SESSION_VERSION_CACHE.get(ckey)
+        if cached is not None:
+            return cached
     with p.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if not line.strip():
@@ -1083,7 +1108,10 @@ def _detect_session_version(path):
                 continue
             if isinstance(event, dict):
                 version = event.get("version")
-                return int(version) if isinstance(version, int) else 1
+                ver = int(version) if isinstance(version, int) else 1
+                if st.st_size > 0:
+                    _SESSION_VERSION_CACHE[(str(p), st.st_ino)] = ver
+                return ver
     return 1
 
 
@@ -1989,6 +2017,29 @@ def _record_agent_turn_v2(agent, path, *, turn_id, user_text, assistant_text,
 
     # The backend history after a real turn normally contains the user request
     # and one or more assistant/tool-result messages.  Persist only that delta.
+    batch: list[dict] = []
+    now_ts = _now_iso()
+
+    def _queue_message(role, blocks, origin=None, parent=None, text=""):
+        event_uuid = uuid.uuid4().hex
+        ev = {
+            "version": 2,
+            "type": "message",
+            "session_id": session_id,
+            "uuid": event_uuid,
+            "parent_uuid": parent,
+            "turn_id": None if turn_id is None else int(turn_id),
+            "role": str(role or "user"),
+            "blocks": blocks or [],
+            "created_at": now_ts,
+        }
+        if origin is not None:
+            ev["origin"] = origin
+        if text:
+            ev["text"] = str(text)
+        batch.append(ev)
+        return event_uuid
+
     first_uuid = None
     last_uuid = None
     parent_uuid = None
@@ -2000,14 +2051,11 @@ def _record_agent_turn_v2(agent, path, *, turn_id, user_text, assistant_text,
         elif not isinstance(blocks, list):
             blocks = [{"type": "text", "text": str(blocks)}]
         origin = _message_origin(role, blocks)
-        event_uuid = append_message(
-            path,
-            session_id=session_id,
-            role=role,
-            blocks=blocks,
+        event_uuid = _queue_message(
+            role,
+            blocks,
             origin=origin,
-            parent_uuid=parent_uuid,
-            turn_id=turn_id,
+            parent=parent_uuid,
             text=_message_text_from_blocks(blocks),
         )
         first_uuid = first_uuid or event_uuid
@@ -2017,52 +2065,59 @@ def _record_agent_turn_v2(agent, path, *, turn_id, user_text, assistant_text,
     if first_uuid is None:
         text = str(user_text or "")
         if text:
-            first_uuid = append_message(
-                path,
-                session_id=session_id,
-                role="user",
-                blocks=[{"type": "text", "text": text}],
+            first_uuid = _queue_message(
+                "user",
+                [{"type": "text", "text": text}],
                 origin={"kind": "human"},
-                turn_id=turn_id,
                 text=text,
             )
             last_uuid = first_uuid
     if last_uuid is None:
         text = str(assistant_text or "")
         if text:
-            last_uuid = append_message(
-                path,
-                session_id=session_id,
-                role="assistant",
-                blocks=[{"type": "text", "text": text}],
+            last_uuid = _queue_message(
+                "assistant",
+                [{"type": "text", "text": text}],
                 origin={"kind": "assistant"},
-                parent_uuid=first_uuid,
-                turn_id=turn_id,
+                parent=first_uuid,
                 text=text,
             )
             first_uuid = first_uuid or last_uuid
     if first_uuid is None:
         return
-    append_turn_end(
-        path,
-        session_id=session_id,
-        turn_id=turn_id,
-        first_uuid=first_uuid,
-        last_uuid=last_uuid,
-    )
+    batch.append({
+        "version": 2,
+        "type": "turn_end",
+        "session_id": session_id,
+        "turn_id": int(turn_id),
+        "first_uuid": first_uuid,
+        "last_uuid": last_uuid,
+        "created_at": now_ts,
+    })
     handler = getattr(agent, "handler", None)
     working = getattr(handler, "working", None) if handler is not None else None
     client = getattr(agent, "llmclient", None)
     backend = getattr(client, "backend", None)
-    append_working_state(
-        path,
-        session_id=session_id,
-        handler_working=working,
-        last_tools=getattr(client, "last_tools", "") if client is not None else "",
-        last_usage_tokens=getattr(backend, "last_usage_tokens", None) if backend is not None else None,
-        session_output_tokens=getattr(backend, "session_output_tokens", None) if backend is not None else None,
-        turn_id=turn_id,
-    )
+    working_event = {
+        "version": 2,
+        "type": "working_state",
+        "session_id": session_id,
+        "turn_id": None if turn_id is None else int(turn_id),
+        "created_at": now_ts,
+        "handler_working": _lightweight_handler_working(working),
+        "last_tools": str(getattr(client, "last_tools", "") or "") if client is not None else "",
+    }
+    last_usage_tokens = getattr(backend, "last_usage_tokens", None) if backend is not None else None
+    if isinstance(last_usage_tokens, dict):
+        working_event["last_usage_tokens"] = last_usage_tokens
+    session_output_tokens = getattr(backend, "session_output_tokens", None) if backend is not None else None
+    if session_output_tokens is not None:
+        try:
+            working_event["session_output_tokens"] = int(session_output_tokens)
+        except Exception:
+            pass
+    batch.append(working_event)
+    append_events(path, batch)
 
 
 def record_agent_turn(agent, *, user_text, assistant_text, source, backend_history_before):

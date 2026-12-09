@@ -166,18 +166,24 @@ def _candidate_skill_files(root: Path) -> Iterable[Path]:
     return sorted(files, key=lambda p: tuple(part.lower() for part in p.relative_to(root).parts))
 
 
+_SKILL_FILE_PARSE_CACHE: dict[tuple[str, int, int], tuple[dict, str]] = {}
+
+
 def clear_skill_cache() -> None:
     _DISCOVERY_CACHE.clear()
+    _SKILL_FILE_PARSE_CACHE.clear()
 
 
 def _normalize_root(root: Path) -> Path:
     return root.expanduser().resolve(strict=False)
 
 
-def _build_discovery_signature(roots: list[Path], cwd: Path) -> tuple:
+def _scan_roots_and_signature(roots: list[Path], cwd: Path) -> tuple[tuple, list[tuple[Path, list[tuple[Path, int, int]]]]]:
     root_signatures = []
+    scanned: list[tuple[Path, list[tuple[Path, int, int]]]] = []
     for root in roots:
         file_entries = []
+        root_files: list[tuple[Path, int, int]] = []
         for skill_file in _candidate_skill_files(root):
             try:
                 stat = skill_file.stat()
@@ -187,8 +193,14 @@ def _build_discovery_signature(roots: list[Path], cwd: Path) -> tuple:
             except ValueError:
                 rel = str(skill_file)
             file_entries.append((rel, stat.st_mtime_ns, stat.st_size))
+            root_files.append((skill_file, stat.st_mtime_ns, stat.st_size))
         root_signatures.append((str(root), tuple(file_entries)))
-    return (str(cwd), tuple(root_signatures))
+        scanned.append((root, root_files))
+    return (str(cwd), tuple(root_signatures)), scanned
+
+
+def _build_discovery_signature(roots: list[Path], cwd: Path) -> tuple:
+    return _scan_roots_and_signature(roots, cwd)[0]
 
 
 def _directory_scope(skill_file: Path, cwd: Path) -> str:
@@ -221,22 +233,27 @@ def discover_skills(
 ) -> list[SkillSpec]:
     roots = [_normalize_root(Path(raw_root)) for raw_root in (search_roots or get_default_skill_roots())]
     cwd_path = _normalize_root(Path(cwd)) if cwd is not None else _normalize_root(Path.cwd())
-    signature = _build_discovery_signature(roots, cwd_path)
+    signature, scanned = _scan_roots_and_signature(roots, cwd_path)
     cached = _DISCOVERY_CACHE.get(signature)
     if cached is not None:
         return list(cached)
 
     skills: list[SkillSpec] = []
     seen_names: set[str] = set()
-    for root in roots:
+    for root, root_files in scanned:
         source = _source_for_root(root)
-        for skill_file in _candidate_skill_files(root):
-            try:
-                text = skill_file.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
+        for skill_file, mtime_ns, size in root_files:
             fallback_name = skill_file.parent.name
-            meta, body = parse_skill_markdown(text, fallback_name)
+            fkey = (str(skill_file), mtime_ns, size)
+            parsed = _SKILL_FILE_PARSE_CACHE.get(fkey)
+            if parsed is None:
+                try:
+                    text = skill_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                parsed = parse_skill_markdown(text, fallback_name)
+                _SKILL_FILE_PARSE_CACHE[fkey] = parsed
+            meta, body = parsed
             name = str(meta.get("name") or fallback_name).strip() or fallback_name
             description = str(meta.get("description") or "").strip()
             when_to_use = str(meta.get("when_to_use") or meta.get("when") or "").strip()

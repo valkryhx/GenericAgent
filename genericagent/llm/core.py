@@ -165,12 +165,25 @@ def trim_messages_history(history, hard_limit_tokens, last_usage=None, owner=Non
         soft = int(getattr(owner, "auto_compact_tokens", 0) or 0) if owner is not None else 0
         if target < soft < hard_limit_tokens:
             target = soft
-        cost = sum(token_meter.estimate_msg_tokens(m, cpt) for m in history)
-        while len(history) > 5 and cost > target:
-            history.pop(0)
-            while history and history[0].get('role') != 'user': history.pop(0)
-            if history and history[0].get('role') == 'user': history[0] = _sanitize_leading_user_msg(history[0])
-            cost = sum(token_meter.estimate_msg_tokens(m, cpt) for m in history)
+        # O(N) 预计算每条消息 token 后按前缀切片，彻底消除 while: pop(0); sum(...) 的 O(N^2) 开销。
+        msg_costs = [token_meter.estimate_msg_tokens(m, cpt) for m in history]
+        cost = sum(msg_costs)
+        start = 0
+        n = len(history)
+        while n - start > 5 and cost > target:
+            cost -= msg_costs[start]
+            start += 1
+            while start < n and history[start].get('role') != 'user':
+                cost -= msg_costs[start]
+                start += 1
+            if start < n and history[start].get('role') == 'user':
+                sanitized = _sanitize_leading_user_msg(history[start])
+                new_cost = token_meter.estimate_msg_tokens(sanitized, cpt)
+                cost += new_cost - msg_costs[start]
+                history[start] = sanitized
+                msg_costs[start] = new_cost
+        if start > 0:
+            del history[:start]
         print(f'[Debug] Trimmed context, current: ~{cost} tokens, {len(history)} messages.')
         if owner is not None:
             # The trim is a per-request projection (history is a deepcopy); record
@@ -1102,7 +1115,8 @@ class BaseSession:
         self.max_retries = max(0, int(cfg.get('max_retries', 4)))
         self.verify = cfg.get('verify', True)
         self.stream = cfg.get('stream', True)
-        default_ct, default_rt = (5, 30) if self.stream else (10, 240)
+        # 流式读超时默认 180s（兼容深度推理/大上下文首字 TTFT，避免 30s 误杀思考中的模型）
+        default_ct, default_rt = (5, 180) if self.stream else (10, 240)
         self.connect_timeout = max(1, int(cfg.get('timeout', default_ct)))
         self.read_timeout = max(5, int(cfg.get('read_timeout', default_rt)))
         def _enum(key, valid):
@@ -1175,7 +1189,10 @@ class BaseSession:
         def _ask_gen():
             with self.lock:
                 self.history.append({"role": "user", "content": [{"type": "text", "text": prompt}]})
-                request_history = copy.deepcopy(self.history)
+                from genericagent.llm.history_projection import NativeHistoryProjection
+                if not hasattr(self, '_history_projection'):
+                    self._history_projection = NativeHistoryProjection()
+                request_history = self._history_projection.clone_all(self.history)
             if self.auto_compact_enabled:
                 trim_messages_history(request_history, self.hard_limit_tokens, self.last_usage_tokens, owner=self)
             messages = self.make_messages(request_history)
@@ -1298,14 +1315,20 @@ class NativeClaudeSession(BaseSession):
         self._apply_claude_thinking(payload)
         payload["metadata"] = {"user_id": json.dumps({"device_id": self._device_id, "account_uuid": self._account_uuid, "session_id": self._session_id}, separators=(',', ':'))}
         if self.tools:
-            claude_tools = openai_tools_to_claude(self.tools)
+            cache_key = id(self.tools), len(self.tools)
+            cached = getattr(self, "_claude_tools_cache", None)
+            if cached and cached[0] == cache_key:
+                claude_tools = cached[1]
+            else:
+                claude_tools = openai_tools_to_claude(self.tools)
+                self._claude_tools_cache = (cache_key, claude_tools)
             tools = [dict(t) for t in claude_tools]; tools[-1]["cache_control"] = {"type": "ephemeral"}
             payload["tools"] = tools
         else: print("[ERROR] No tools provided for this session.")
         payload['system'] = [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}]
         if self.system:
             if self.fake_cc_system_prompt: messages[0]["content"].insert(0, {"type": "text", "text": self.system})
-            else: payload["system"] = [{"type": "text", "text": self.system}]
+            else: payload["system"] = [{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}]
         user_idxs = [i for i, m in enumerate(messages) if m['role'] == 'user']
         for idx in user_idxs[-2:]:
             messages[idx] = {**messages[idx], "content": list(messages[idx]["content"])}
@@ -1318,14 +1341,19 @@ class NativeClaudeSession(BaseSession):
         assert type(msg) is dict
         with self.lock:
             self.history.append(msg)
+            proj_mode = os.environ.get('GA_HISTORY_PROJECTION')
+            from genericagent.llm.history_projection import NativeHistoryProjection
+            if not hasattr(self, '_history_projection'):
+                self._history_projection = NativeHistoryProjection()
             request_history = None
-            if os.environ.get('GA_HISTORY_PROJECTION') == 'incremental':
-                from genericagent.llm.history_projection import NativeHistoryProjection
-                if not hasattr(self, '_history_projection'):
-                    self._history_projection = NativeHistoryProjection()
+            if proj_mode == 'incremental':
                 request_history = self._history_projection.normalize(self.history, preserve_strings=True)
-            if request_history is None:
+                if request_history is None:
+                    request_history = copy.deepcopy(self.history)
+            elif proj_mode == 'full':
                 request_history = copy.deepcopy(self.history)
+            else:
+                request_history = self._history_projection.clone_all(self.history)
         if self.auto_compact_enabled:
             trim_messages_history(request_history, self.hard_limit_tokens, self.last_usage_tokens, owner=self)
         messages = [{"role": m["role"], "content": _content_blocks(m["content"])} for m in request_history]

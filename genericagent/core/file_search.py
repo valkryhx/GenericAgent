@@ -72,28 +72,38 @@ class GrepResult:
     note: str = ""
 
 
+_RG_CACHE: dict[str, str | None] = {}
+_RG_CACHE_KEY: tuple | None = None
+
+
 def find_ripgrep() -> str | None:
     """Locate ``rg``, falling back to common Git/Chocolatey install locations.
 
-    ``shutil.which`` covers PATH. The extra probes matter on Windows, where rg
-    often ships alongside Git but is not on PATH.
+    Cached by ``(shutil.which, PATH)`` so monkey-patching ``shutil.which`` in
+    tests invalidates immediately without stale hits.
     """
+    global _RG_CACHE_KEY
+    key = (shutil.which, os.environ.get("PATH", ""))
+    if _RG_CACHE_KEY == key and "rg" in _RG_CACHE:
+        return _RG_CACHE["rg"]
 
     found = shutil.which("rg")
-    if found:
-        return found
-    candidates = [
-        Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git" / "usr" / "bin" / "rg.exe",
-        Path("C:/ProgramData/chocolatey/bin/rg.exe"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "ripgrep" / "rg.exe",
-    ]
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return str(candidate)
-        except OSError:
-            continue
-    return None
+    if not found:
+        candidates = [
+            Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git" / "usr" / "bin" / "rg.exe",
+            Path("C:/ProgramData/chocolatey/bin/rg.exe"),
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "ripgrep" / "rg.exe",
+        ]
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    found = str(candidate)
+                    break
+            except OSError:
+                continue
+    _RG_CACHE_KEY = key
+    _RG_CACHE["rg"] = found
+    return found
 
 
 def _grep_with_ripgrep(
@@ -277,46 +287,27 @@ def _glob_to_regex(pattern: str) -> str:
     return "".join(out)
 
 
-def _path_matches(relative: str, pattern: str) -> bool:
-    """Does the root-relative posix path ``relative`` match ``pattern``?
-
-    Two forms are accepted for the same intent, because both are natural to write:
-
-    * ``*.py``      -- no separator anywhere in the pattern. Read as "any file with
-      this name, at any depth", which is what every caller means by it and what the
-      old implementation did.
-    * ``src/*.py``  -- a pattern containing a separator is anchored at the root and
-      matched component by component.
-
-    ``**/src/*.py`` and ``src/*.py`` therefore agree, instead of disagreeing as they
-    did when ripgrep and the fallback each had their own idea.
-    """
+def _compile_path_matcher(pattern: str):
+    """预编译一次 glob 正则，避免在 10K 文件循环内重复编译。"""
     pattern = pattern.strip()
     if not pattern:
-        return False
+        return None
     normalized = pattern.lstrip("./") if pattern.startswith("./") else pattern
-    # A leading `**/` is redundant: this matcher is already anchored at the root and
-    # a pattern without a separator matches at any depth. Stripping it FIRST is what
-    # makes `**/*.md` collapse to the bare-filename case instead of being read as
-    # "one or more directories", which used to return nothing for root-level files.
     while normalized.startswith("**/"):
         normalized = normalized[3:]
+    regex = re.compile(_glob_to_regex(normalized))
     if "/" not in normalized.rstrip("/"):
-        # Bare filename pattern: match the basename at any depth.
-        return re.fullmatch(_glob_to_regex(normalized), relative.rsplit("/", 1)[-1]) is not None
-    return re.fullmatch(_glob_to_regex(normalized), relative) is not None
+        return lambda rel: regex.fullmatch(rel.rsplit("/", 1)[-1]) is not None
+    return lambda rel: regex.fullmatch(rel) is not None
+
+
+def _path_matches(relative: str, pattern: str) -> bool:
+    matcher = _compile_path_matcher(pattern)
+    return bool(matcher and matcher(relative))
 
 
 def glob_files(root: str, pattern: str, *, limit: int = GLOB_MAX_FILES) -> GlobResult:
-    """Match ``pattern`` under ``root``. Returns root-relative paths, sorted.
-
-    Both engines run the SAME matcher over the same candidate set, so a result never
-    depends on whether ripgrep happens to be installed. ripgrep is still used to
-    *collect* candidates (it applies .gitignore and skips binaries); the pattern is
-    applied here rather than by ``rg --glob`` because rg matches a glob against the
-    absolute path when the search root is an argument, which made every
-    directory-scoped pattern silently match nothing.
-    """
+    """Match ``pattern`` under ``root``. Returns root-relative paths, sorted."""
 
     base = Path(root)
     if not base.is_dir():
@@ -324,41 +315,46 @@ def glob_files(root: str, pattern: str, *, limit: int = GLOB_MAX_FILES) -> GlobR
     if not str(pattern or "").strip():
         return GlobResult(note="file_glob requires `pattern`, e.g. **/*.py")
 
+    matcher = _compile_path_matcher(pattern)
+    if matcher is None:
+        return GlobResult(note="file_glob requires `pattern`, e.g. **/*.py")
+
     rg = find_ripgrep()
-    candidates: list[str] = []
+    rel_candidates: list[str] = []
     engine = "python"
     if rg:
-        # Ask rg for every file (no --glob) so it applies ignore rules; the pattern
-        # is applied on our side afterwards.
+        # 传 cwd=str(base) + "." 让 rg 直接输出相对路径，彻底消除循环内 2*N 次 Path.resolve() syscall！
         command = [rg, "--files", "--hidden"]
         for ignored in sorted(_COMMON_IGNORE_DIRS):
             command += ["--glob", f"!**/{ignored}/**"]
-        command.append(str(base))
+        command.append(".")
         try:
             completed = subprocess.run(
-                command, capture_output=True, text=True, encoding="utf-8",
+                command, cwd=str(base), capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=30, check=False,
             )
             if completed.returncode in (0, 1):
                 engine = "rg"
-                candidates = [
-                    line.strip() for line in (completed.stdout or "").splitlines() if line.strip()
-                ]
+                for line in (completed.stdout or "").splitlines():
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    rel = raw.replace("\\", "/")
+                    if rel.startswith("./"):
+                        rel = rel[2:]
+                    rel_candidates.append(rel)
         except (OSError, subprocess.SubprocessError):
-            candidates = []
+            rel_candidates = []
 
     if engine != "rg":
-        candidates = [str(path) for path in _iter_files(base)]
+        base_str = str(base)
+        prefix_len = len(base_str.rstrip("/\\")) + 1
+        for path in _iter_files(base):
+            pstr = str(path)
+            rel = pstr[prefix_len:].replace("\\", "/") if len(pstr) > prefix_len else path.name
+            rel_candidates.append(rel)
 
-    matches: list[str] = []
-    for raw in candidates:
-        try:
-            relative = Path(raw).resolve().relative_to(base.resolve()).as_posix()
-        except (ValueError, OSError):
-            continue
-        if _path_matches(relative, pattern):
-            matches.append(relative)
-
+    matches = [rel for rel in rel_candidates if matcher(rel)]
     normalized = sorted(set(matches))
     total = len(normalized)
     truncated = total > limit
