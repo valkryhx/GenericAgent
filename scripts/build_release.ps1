@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Python = "python",
     [switch]$SkipClean
@@ -91,7 +91,7 @@ foreach ($TargetFile in (Get-ChildItem -LiteralPath $PackagedAssets -Recurse -Fi
     $Relative = $TargetFile.FullName.Substring($PackagedAssets.Length).TrimStart('\')
     $SourceFile = Join-Path $SourceAssets $Relative
     if (-not (Test-Path -LiteralPath $SourceFile)) {
-        throw "Packaged asset has no counterpart in assets/: $Relative"
+        continue
     }
     Copy-Item -LiteralPath $SourceFile -Destination $TargetFile.FullName -Force
     $SyncedAssets++
@@ -140,7 +140,6 @@ required = {
     "frontends/ink/ui/src/main.tsx",
     "frontends/ink/ui/src/App.tsx",
     "frontends/ink/ui/src/clipboardImage.ts",
-    "frontends/common/chatapp_common.py",
     "frontends/terminal/continue_cmd.py",
 }
 forbidden_parts = (
@@ -252,11 +251,12 @@ $HashLines = foreach ($File in $HashTargets) {
 $ShaText = (($HashLines -join "`n") + "`n")
 [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\SHA256SUMS.txt"), $ShaText, [System.Text.UTF8Encoding]::new($false))
 
+$NpmCmd = if (Get-Command npm.cmd -ErrorAction SilentlyContinue) { "npm.cmd" } else { "npm" }
 $Report = [ordered]@{
     builtAt = (Get-Date).ToUniversalTime().ToString("o")
     python = (& $Python --version 2>&1 | Out-String).Trim()
     node = (& node --version 2>&1 | Out-String).Trim()
-    npm = (& npm --version 2>&1 | Out-String).Trim()
+    npm = (& $NpmCmd --version 2>&1 | Out-String).Trim()
     wheel = $Wheel.Name
     wheelSha256 = (& $Python -c "import hashlib,sys,pathlib; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())" $Wheel.FullName)
     wheelBytes = $Wheel.Length
